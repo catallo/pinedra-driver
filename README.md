@@ -9,6 +9,10 @@ conversion, display lists and buffer objects. It turns all of it into the packet
 from a command ring in shared memory. The runtime beside it gives SDL2 video, input and sound drivers
 for the MiSTer.
 
+<p align="center"><img src="doc/architecture.svg" alt="How Pinedra GPU draws a frame: the driver on the ARM, shared DDR3, the FPGA core with two pixel pipelines per tile, and the video outputs" width="760"></p>
+
+The driver is the top lane of this picture, and the rest is the core in pinedra-gpu.
+
 Pinedra GPU is two repositories. This one holds the driver, the runtime and the SDK with its porters'
 guide (`sdk/docs/`), and **[pinedra-gpu](https://github.com/catallo/pinedra-gpu)** the GPU core, its
 specification and the bit-exact Python model the driver is a C port of. Any program on the MiSTer's ARM
