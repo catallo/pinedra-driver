@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/branding/png/pinedra-banner.png" alt="Pinedra GPU" width="100%"></p>
 
-# Pinedra driver
+# Pinedra driver & SDK
 
 The driver of Pinedra GPU, a fixed-function 3D graphics processor for the MiSTer FPGA. It runs on the
 DE10-Nano's ARM (a dual Cortex-A9 with NEON) as the system's OpenGL library, `libGL.so.1`, and gives
