@@ -118,8 +118,8 @@ Send us the `.pndc` (or the trace) with a report: it's the fastest way to a driv
 
 ## Reporting
 
-Open an issue in the SDK's repository (its forms for a bug and for a missing function ask for the
-following), questions go to its Discussions. What we need: the SDK's `VERSIONS` (or its release tag),
+Open an issue at github.com/catallo/pinedra-driver (a bug, a missing function, or a question).
+What we need: the SDK's `VERSIONS` (or its release tag),
 what you did, what you expected, the program's log, and if
 it's about drawing, a capture or a minimal
 program. A missing GL function or behaviour belongs in the driver: report it rather than working
