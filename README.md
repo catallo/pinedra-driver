@@ -9,18 +9,14 @@ conversion, display lists and buffer objects. It turns all of it into the packet
 from a command ring in shared memory. The runtime beside it gives SDL2 video, input and sound drivers
 for the MiSTer.
 
-This repository holds the driver, the porters' guide and the runtime the games share. The other parts
-of the stack:
+Pinedra GPU is two repositories. This one holds the driver, the runtime and the SDK with its porters'
+guide (`sdk/docs/`), and **[pinedra-gpu](https://github.com/catallo/pinedra-gpu)** the GPU core, its
+specification and the bit-exact Python model the driver is a C port of. Any program on the MiSTer's ARM
+can draw with them.
 
-- **[pinedra-gpu](https://github.com/catallo/pinedra-gpu)**: the GPU core, its specification and the
-  bit-exact Python model the driver is a C port of.
-- **[Pinedra Collection](https://github.com/pinedra-collection/collection)**: the launcher and the
-  build recipes of the games, apps and demos that run on Pinedra GPU.
-
-Pinedra GPU stands on its own: any program on the MiSTer's ARM can draw with the core and the driver,
-and the porters' guide in `sdk/docs/` says how. Pinedra Collection is one program that uses it, a
-collection of games, apps and demos with a launcher for players. Each Collection release ships a
-tested Pinedra GPU core and driver inside it, as a game ships its engine.
+There is also **[Pinedra Collection](https://github.com/pinedra-collection/collection)**, a separate
+project: a collection of games, apps and demos for players, with a launcher, that runs on Pinedra GPU.
+Each of its releases ships a tested core and driver, as a game ships its engine.
 
 ## What is here
 
