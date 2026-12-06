@@ -14,7 +14,38 @@ permissions:
   contents: read
 
 jobs:
+  # code or only documentation: a pull request or push that changes nothing but Markdown, doc/*.svg,
+  # assets/ or the licence texts needs no build, no tests and no benches (the secret scan still runs)
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.p.outputs.code }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: p
+        name: Code or only documentation
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            pull_request) range="$BASE...HEAD" ;;
+            push) range="$BEFORE..HEAD" ;;
+            *) range="" ;;
+          esac
+          code=true files=""
+          if [ -n "$range" ] && files=$(git diff --name-only $range 2>/dev/null) && [ -n "$files" ]; then
+            echo "$files" | grep -qvE '(\.md$|^doc/[^/]*\.svg$|^assets/|^COPYING|^\.gitignore$)' || code=false
+          fi
+          echo "$(echo "$files" | grep -c .) files changed, code=$code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   host:
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -37,6 +68,8 @@ jobs:
           exit $bad
 
   arm:
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -65,12 +98,14 @@ jobs:
   result:
     name: CI result
     if: always()
-    needs: [host, arm, secret-scan]
+    needs: [plan, host, arm, secret-scan]
     runs-on: ubuntu-24.04
     steps:
       - name: Everything passed
         run: |
-          echo "host ${{ needs.host.result }}, arm ${{ needs.arm.result }}, secret scan ${{ needs.secret-scan.result }}"
-          for r in "${{ needs.host.result }}" "${{ needs.arm.result }}" "${{ needs.secret-scan.result }}"; do
-            [ "$r" = success ] || exit 1
+          code="${{ needs.plan.outputs.code }}"
+          echo "code $code: host ${{ needs.host.result }}, arm ${{ needs.arm.result }}, secret scan ${{ needs.secret-scan.result }}"
+          [ "${{ needs.plan.result }}" = success ] && [ "${{ needs.secret-scan.result }}" = success ] || exit 1
+          for r in "${{ needs.host.result }}" "${{ needs.arm.result }}"; do
+            [ "$r" = success ] || { [ "$r" = skipped ] && [ "$code" = false ]; } || exit 1
           done
