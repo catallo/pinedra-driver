@@ -12,6 +12,9 @@ B=${ZLTEST:-build/host/zltest}
 T=$(mktemp -d "${TMPDIR:-/tmp}/zltest.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 bad=0
+# the model's renders side by side, as many as there are cores (PND_JOBS): all 32 at once filled a
+# CI runner's 16 GB and it was shut down
+J=${PND_JOBS:-$(nproc)}
 v_env() { case $1 in off) echo "PND_CLEAR_TAIL=0 PND_ZLAYERS=0";; two) echo "PND_ZLAYERS=2";; now) echo "PND_CLEAR_TAIL=0";; *) echo "PND_NONE=0";; esac; }
 for p in e f; do
     m=""; [ $p = f ] && m=f
@@ -20,6 +23,7 @@ for p in e f; do
         env $(v_env $v) $B "t$m" > "$T/$p.$v.t.log" 2>> "$T/$p.$v.err" || { echo "FAILED: zltest t$m ($v)"; bad=1; }
         cmp -s "$T/$p.$v.log" "$T/$p.$v.t.log" || { echo "FAILED: path $p, $v: the log differs with the thread"; bad=1; }
         for f in 2 3 4 5; do
+            while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done   # $J renders at a time
             ( env $(v_env $v) $B "x$m" $f "$T/$p.$v.$f" > /dev/null 2>> "$T/$p.$v.err" \
                 && python3 tools/render_capture.py "$T/$p.$v.$f" > "$T/$p.$v.$f.render" 2>&1 ) &
         done

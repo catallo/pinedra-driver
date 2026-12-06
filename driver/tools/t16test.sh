@@ -16,6 +16,9 @@ B=${T16TEST:-build/host/t16test}
 T=$(mktemp -d "${TMPDIR:-/tmp}/t16test.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 bad=0
+# the model's renders side by side, as many as there are cores (PND_JOBS): all 24 at once filled a
+# CI runner's 16 GB
+J=${PND_JOBS:-$(nproc)}
 for p in e f; do
     m=""; [ $p = f ] && m=f
     $B "x$m" > "$T/$p.unset.log" 2> "$T/$p.err" || { echo "FAILED: t16test x$m"; bad=1; }
@@ -25,6 +28,7 @@ for p in e f; do
         PND_TEX16=$v PND_KEEP_TEXTURES=1 $B "x$m" > "$T/$p.$v.keep.log" 2>> "$T/$p.err" || { echo "FAILED: t16test x$m (PND_TEX16=$v, kept)"; bad=1; }
         cmp -s "$T/$p.$v.log" "$T/$p.$v.t.log" || { echo "FAILED: path $p, PND_TEX16=$v: the log differs with the thread"; bad=1; }
         for f in 1 2 3 5; do
+            while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done   # $J renders at a time
             ( PND_TEX16=$v $B "x$m" $f "$T/$p.$v.$f" > /dev/null 2>> "$T/$p.err" \
                 && python3 tools/render_capture.py "$T/$p.$v.$f" > "$T/$p.$v.$f.render" 2>&1 ) &
         done
