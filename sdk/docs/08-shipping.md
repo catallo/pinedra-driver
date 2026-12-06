@@ -88,12 +88,14 @@ your folder leaves a boot line that does nothing (it checks for the daemon first
 
 The core and the driver of one SDK belong together: the driver talks to the core it was built
 for. Ship `core/` and `lib/` from the same SDK, and update both when you move to a newer SDK.
-Ship the driver as the binary in `lib/`, not the source in `driver/` (it isn't public yet).
+The driver and the runtime's own files are under the LGPL-3.0, the core under the GPL-3.0: ship
+them as they are and point to their source (github.com/catallo/pinedra-driver,
+github.com/catallo/pinedra-gpu).
 Ports with different SDK versions live side by side on one card, each with its own copy.
 
 ### Beside Pinedra's game collection
 
-Players may also have Pinedra GPU (the game collection) installed. That's fine: its daemon acts
+Players may also have Pinedra Collection (the game collection) installed. That's fine: its daemon acts
 only on its own games' names, your daemon only on yours, and each runs its own copy of the core
 and the driver. Never put files into `/media/fat/pinedra` or `/media/fat/games/pinedra`: they
 belong to the collection and its updates.
@@ -102,8 +104,8 @@ belong to the collection and its updates.
 
 Your port is yours, and shipping it on your own as above is the normal way. If you'd ever like it
 to become part of Pinedra's game collection as well (installed through update_all with the other
-games, started from Pinedra Collection), you're welcome to: just say so in Discussions and we'll
-figure it out together. It's an offer, not something you're asked to do.
+games, started from Pinedra Collection), you're welcome to: open a pull request at
+github.com/pinedra-collection/collection, or an issue there to talk it over first. It's an offer, not something you're asked to do.
 
 ## Starting your program
 
