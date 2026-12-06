@@ -1,0 +1,76 @@
+# Every pull request and every push to main: the host build and its checks, the ARM build in the build
+# container, and a secret scan. The checks that compare the driver's packets with the model's take
+# pinedra-gpu's model, tests, tools and benches from its main branch, beside this repository.
+# "CI result" sums it up: the check that main's protection asks for.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: catallo/pinedra-gpu
+          path: gpu
+      - name: The model beside the driver
+        run: for d in model tests tools sim; do ln -s "gpu/$d" "$d"; done
+      - name: Build
+        run: make -C driver -j4
+      - name: The host checks
+        run: |
+          bad=0
+          for t in driver/tools/*test.sh; do
+            echo "::group::$t"
+            if bash "$t"; then echo "$t passed"; else echo "::error::$t failed"; bad=1; fi
+            echo "::endgroup::"
+          done
+          exit $bad
+
+  arm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: The build container
+        run: docker build -t pinedra-arm driver/docker
+      - name: The driver's tools for the MiSTer
+        run: make -C driver arm
+      - name: libGL.so.1 and libGLU.so.1
+        run: |
+          ports/runtime/build.sh work gl
+          ls -la work/runtime/lib/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libgl-armhf
+          path: work/runtime/lib/
+
+  secret-scan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.18.4 detect --source /repo --redact --verbose
+
+  result:
+    name: CI result
+    if: always()
+    needs: [host, arm, secret-scan]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Everything passed
+        run: |
+          echo "host ${{ needs.host.result }}, arm ${{ needs.arm.result }}, secret scan ${{ needs.secret-scan.result }}"
+          for r in "${{ needs.host.result }}" "${{ needs.arm.result }}" "${{ needs.secret-scan.result }}"; do
+            [ "$r" = success ] || exit 1
+          done

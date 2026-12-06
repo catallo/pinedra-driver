@@ -1,0 +1,1856 @@
+diff --git a/src/audio/SDL_audio.c b/src/audio/SDL_audio.c
+index 96586fe..05d88dc 100644
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -42,6 +42,9 @@ static SDL_AudioDevice *open_devices[16];
+ 
+ /* Available audio drivers */
+ static const AudioBootStrap *const bootstrap[] = {
++#if defined(SDL_AUDIO_DRIVER_DISK) && defined(__LINUX__)
++    &MRAUDIO_bootstrap, /* MiSTer's /dev/MrAudio, paced by the core: first where it exists */
++#endif
+ #ifdef SDL_AUDIO_DRIVER_PULSEAUDIO
+     &PULSEAUDIO_bootstrap,
+ #endif
+diff --git a/src/audio/SDL_sysaudio.h b/src/audio/SDL_sysaudio.h
+index d569ba7..626c20d 100644
+--- a/src/audio/SDL_sysaudio.h
++++ b/src/audio/SDL_sysaudio.h
+@@ -178,6 +178,7 @@ typedef struct AudioBootStrap
+ } AudioBootStrap;
+ 
+ /* Not all of these are available in a given build. Use #ifdefs, etc. */
++extern AudioBootStrap MRAUDIO_bootstrap;
+ extern AudioBootStrap PIPEWIRE_bootstrap;
+ extern AudioBootStrap PULSEAUDIO_bootstrap;
+ extern AudioBootStrap ALSA_bootstrap;
+diff --git a/src/audio/alsa/SDL_alsa_audio.c b/src/audio/alsa/SDL_alsa_audio.c
+index 3ed66f2..514f934 100644
+--- a/src/audio/alsa/SDL_alsa_audio.c
++++ b/src/audio/alsa/SDL_alsa_audio.c
+@@ -645,8 +645,9 @@ static int ALSA_OpenDevice(_THIS, const char *devname)
+         this->spec.channels = channels;
+     }
+ 
+-    /* Set the audio rate */
+-    rate = this->spec.freq;
++    /* Set the audio rate. Below 22,050 Hz the device gets 48 kHz and SDL converts: the MiSTer's
++       ALSA chain (rate plugin to /dev/MrAudio) refuses 11,025 Hz, which Descent II asks for. */
++    rate = this->spec.freq < 22050 ? 48000 : this->spec.freq;
+     status = ALSA_snd_pcm_hw_params_set_rate_near(pcm_handle, hwparams,
+                                                   &rate, NULL);
+     if (status < 0) {
+diff --git a/src/audio/disk/SDL_mraudio.c b/src/audio/disk/SDL_mraudio.c
+new file mode 100644
+index 0000000..e8780e7
+--- /dev/null
++++ b/src/audio/disk/SDL_mraudio.c
+@@ -0,0 +1,317 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* sched_setaffinity */
++#endif
++#include "../../SDL_internal.h"
++
++#if defined(SDL_AUDIO_DRIVER_DISK) && defined(__LINUX__)
++
++/* MiSTer's audio, paced by the core. /dev/MrAudio (the kernel's MiSTer-audio-spi driver) copies
++ * what is written into a 512 KB ring that the core plays at 48 kHz, 16-bit stereo; it never
++ * blocks a writer. Read after an open, it reports the core's read pointer and how many bytes are
++ * still to play ("rptr: %6d, wptr: %6d, len: %6d, comp: %1d"). This driver writes a period
++ * whenever less than MRAUDIO_QUEUE periods are queued (PND_AUDIO_MS another number: MRAUDIO_Queue).
++ * Through ALSA a dummy card paces the
++ * writes, and its clock runs ahead of the core's by about 0.2 %: the queue, and with it the
++ * sound's delay, grows by about 50 ms a minute until the core speeds up at 64 KB (340 ms).
++ *
++ * The kernel has one ring and one write pointer for everybody, and ALSA's default device on the
++ * card ends in it too. When the pointer it reports has moved further than this driver wrote,
++ * another program is writing sound as well: it keeps the queue full, and of this one a period
++ * gets through now and then (two players' cards started another Quake beside ours through a
++ * section of MiSTer.ini, 2026-11). Nothing here can mend that; a line on stderr says so, and one
++ * at the start says that this driver is the one in use. Neither changes when anything is written.
++ *
++ * The audio thread starts on core 1, beside MiSTer's main process (pinned there, a polling loop
++ * that takes what nobody else wants), as core 0 has the thread that draws; the Pinedra driver's
++ * thread moves it to the core with more room (driver/src/thread.c, place_threads). */
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <sched.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "SDL_timer.h"
++#include "SDL_audio.h"
++#include "../SDL_audio_c.h"
++#include "../SDL_sysaudio.h"
++
++#define _THIS SDL_AudioDevice *_this
++
++#define MRAUDIO_DEV    "/dev/MrAudio"
++#define MRAUDIO_RATE   48000
++#define MRAUDIO_PERIOD 512 /* frames per write: 10.7 ms */
++#define MRAUDIO_QUEUE  3   /* periods still to play when the next is written: 32 ms (PND_AUDIO_MS) */
++#define MRAUDIO_RING   (512 * 1024) /* the kernel's ring */
++
++struct SDL_PrivateAudioData
++{
++    int fd;
++    Uint8 *mixbuf;
++    int target; /* bytes queued at most before a write: periods (MRAUDIO_Queue) times a period's bytes */
++    /* another program's writes (MRAUDIO_Others): the kernel's write pointer at the last reading
++     * (-1 none) and what was written here since; what the pointer moved beyond that in this half
++     * second, the half seconds in a row with four periods and more of it, the line said */
++    int wptr, wrote, foreign, foreign_windows, foreign_said;
++    Uint32 win_start;
++    /* the Pinedra driver's pnd_gl_core_gone (MRAUDIO_CoreGone) and the calls until it is looked
++     * for again */
++    int (*gone_fn)(void);
++    int gone_look;
++};
++
++/* The Pinedra driver's word that the core this program drew on is gone (libGL.so.1's
++ * pnd_gl_core_gone, driver 0.5.19 on): MiSTer's main program loaded another core, or this one
++ * again, and the program has been asked to end. The kernel's ring is everybody's and the core
++ * loaded next plays whatever is written into it, while a program can take seconds to end: the
++ * game just left was heard again for a moment after the silence of the core's loading. From
++ * that word on nothing is written; the periods pass at the pace they had. The function is
++ * looked for among the program's own symbols and in a libGL.so.1 that is loaded already (the
++ * video driver loads it), about once a second until it is there; a library without it, or a
++ * program that draws with none, is never told and writes as before. */
++static SDL_bool MRAUDIO_CoreGone(struct SDL_PrivateAudioData *h)
++{
++    if (!h->gone_fn && h->gone_look-- <= 0) {
++        void *lib;
++        h->gone_look = 100;
++        h->gone_fn = (int (*)(void))dlsym(RTLD_DEFAULT, "pnd_gl_core_gone");
++        if (!h->gone_fn && (lib = dlopen("libGL.so.1", RTLD_LAZY | RTLD_NOLOAD)) != NULL) {
++            h->gone_fn = (int (*)(void))dlsym(lib, "pnd_gl_core_gone"); /* the handle stays: the library does too */
++        }
++    }
++    return h->gone_fn && h->gone_fn() ? SDL_TRUE : SDL_FALSE;
++}
++
++/* bytes the core still has to play, or -1; the kernel's write pointer into *wptr, -1 without */
++static int MRAUDIO_Queued(int *wptr)
++{
++    char msg[96];
++    const char *p;
++    ssize_t n;
++    int fd = open(MRAUDIO_DEV, O_RDONLY | O_CLOEXEC);
++    *wptr = -1;
++    if (fd < 0) {
++        return -1;
++    }
++    n = read(fd, msg, sizeof(msg) - 1);
++    close(fd);
++    if (n <= 0) {
++        return -1;
++    }
++    msg[n] = 0;
++    p = SDL_strstr(msg, "wptr:");
++    if (p) {
++        *wptr = SDL_atoi(p + 5);
++    }
++    p = SDL_strstr(msg, "len:");
++    return p ? SDL_atoi(p + 4) : -1;
++}
++
++/* the kernel's write pointer against what was written here since the last reading: counted only,
++ * for the line on stderr */
++static void MRAUDIO_Others(_THIS, int wptr)
++{
++    struct SDL_PrivateAudioData *h = _this->hidden;
++    Uint32 now = SDL_GetTicks();
++    if (wptr >= 0 && h->wptr >= 0) {
++        int more = (wptr - h->wptr - h->wrote) % MRAUDIO_RING;
++        if (more < 0) {
++            more += MRAUDIO_RING;
++        }
++        if (more < MRAUDIO_RING / 2) {
++            h->foreign += more;
++        }
++    }
++    h->wptr = wptr;
++    h->wrote = 0;
++    if (now - h->win_start >= 500) {
++        h->foreign_windows = h->foreign > 4 * (int)_this->spec.size ? h->foreign_windows + 1 : 0;
++        if (h->foreign_windows == 2 && !h->foreign_said) {
++            fprintf(stderr, "SDL mraudio: another program writes to %s too (%d bytes in half a second that are not from "
++                            "here): the sound of both is mixed up, and little of this one gets through\n",
++                    MRAUDIO_DEV, h->foreign);
++            h->foreign_said = 1;
++        }
++        h->foreign = 0;
++        h->win_start = now;
++    }
++}
++
++static void MRAUDIO_ThreadInit(_THIS)
++{
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    CPU_SET(1, &set);
++    sched_setaffinity(0, sizeof(set), &set);
++}
++
++static void MRAUDIO_WaitDevice(_THIS)
++{
++    int last = -1;
++    if (MRAUDIO_CoreGone(_this->hidden)) {
++        SDL_Delay(MRAUDIO_PERIOD * 1000 / MRAUDIO_RATE + 1); /* a period's time, 11 ms */
++        return;
++    }
++    for (;;) {
++        int wptr;
++        int q = MRAUDIO_Queued(&wptr);
++        MRAUDIO_Others(_this, wptr);
++        /* a queue that does not shrink is not being played (no core reading it): write anyway */
++        if (q <= _this->hidden->target || (last >= 0 && q >= last)) {
++            return;
++        }
++        last = q;
++        /* the core plays 192 bytes a millisecond */
++        SDL_Delay((Uint32)((q - _this->hidden->target) / (MRAUDIO_RATE * 4 / 1000)) + 1);
++    }
++}
++
++static void MRAUDIO_PlayDevice(_THIS)
++{
++    const Uint8 *p = _this->hidden->mixbuf;
++    size_t left = _this->spec.size;
++    if (MRAUDIO_CoreGone(_this->hidden)) {
++        return; /* no core of this program's to play it: the next one's ring stays as it is */
++    }
++    while (left) {
++        ssize_t n = write(_this->hidden->fd, p, left);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            SDL_OpenedAudioDeviceDisconnected(_this);
++            return;
++        }
++        p += n;
++        left -= (size_t)n;
++    }
++    _this->hidden->wrote += (int)_this->spec.size;
++}
++
++static Uint8 *MRAUDIO_GetDeviceBuf(_THIS)
++{
++    return _this->hidden->mixbuf;
++}
++
++static void MRAUDIO_CloseDevice(_THIS)
++{
++    if (_this->hidden->fd >= 0) {
++        close(_this->hidden->fd);
++    }
++    SDL_free(_this->hidden->mixbuf);
++    SDL_free(_this->hidden);
++}
++
++/* The periods kept queued: MRAUDIO_QUEUE, or PND_AUDIO_MS milliseconds rounded to whole periods of
++ * 10.7 ms, 2 to 24 (about 21 to 256 ms; another number is not taken and says so). A program whose
++ * sound comes in bursts runs the short queue dry and is heard with gaps: a mixer that makes a large
++ * buffer at once, or a game's main thread that holds the audio thread up (a port of a handheld's
++ * game, 2026-11-28, patched this library for 9 periods). Every sound comes as much later. The core
++ * plays faster from 64 KB queued on (340 ms), so 24 periods stay well below. *ms: what is in force. */
++static int MRAUDIO_Queue(int *ms)
++{
++    const char *s = SDL_getenv("PND_AUDIO_MS");
++    int n = MRAUDIO_QUEUE;
++    if (s && *s) {
++        int want = SDL_atoi(s);
++        int k = want > 0 && want < 10000 ? (want * (MRAUDIO_RATE / 1000) + MRAUDIO_PERIOD / 2) / MRAUDIO_PERIOD : 0;
++        if (k >= 2 && k <= 24) {
++            n = k;
++        } else {
++            fprintf(stderr, "SDL mraudio: PND_AUDIO_MS=%s not taken (2 to 24 periods of %d frames, about 21 to 256 ms)\n", s,
++                    MRAUDIO_PERIOD);
++        }
++    }
++    *ms = n * MRAUDIO_PERIOD * 1000 / MRAUDIO_RATE;
++    return n;
++}
++
++static int MRAUDIO_OpenDevice(_THIS, const char *devname)
++{
++    int queue, queue_ms;
++    _this->hidden = (struct SDL_PrivateAudioData *)SDL_calloc(1, sizeof(*_this->hidden));
++    if (!_this->hidden) {
++        return SDL_OutOfMemory();
++    }
++    _this->hidden->fd = open(MRAUDIO_DEV, O_WRONLY | O_CLOEXEC);
++    if (_this->hidden->fd < 0) {
++        return SDL_SetError("Couldn't open %s: %s", MRAUDIO_DEV, strerror(errno));
++    }
++
++    /* what the core plays; SDL converts the program's format */
++    _this->spec.freq = MRAUDIO_RATE;
++    _this->spec.format = AUDIO_S16LSB;
++    _this->spec.channels = 2;
++    _this->spec.samples = MRAUDIO_PERIOD;
++    SDL_CalculateAudioSpec(&_this->spec);
++    queue = MRAUDIO_Queue(&queue_ms);
++    _this->hidden->target = queue * (int)_this->spec.size;
++
++    _this->hidden->mixbuf = (Uint8 *)SDL_malloc(_this->spec.size);
++    if (!_this->hidden->mixbuf) {
++        return SDL_OutOfMemory();
++    }
++    SDL_memset(_this->hidden->mixbuf, _this->spec.silence, _this->spec.size);
++
++    /* A period of silence first: a core that has played nothing since it was loaded skips to
++     * the first write it sees, and only then reports a queue that means something. */
++    MRAUDIO_PlayDevice(_this);
++    _this->hidden->wptr = -1;
++    _this->hidden->wrote = 0;
++    _this->hidden->win_start = SDL_GetTicks();
++    fprintf(stderr, "SDL mraudio: %s, a period of %d frames whenever fewer than %d are queued (%d ms%s)\n", MRAUDIO_DEV,
++            MRAUDIO_PERIOD, queue * MRAUDIO_PERIOD, queue_ms, queue != MRAUDIO_QUEUE ? ", PND_AUDIO_MS" : "");
++    return 0;
++}
++
++static void MRAUDIO_DetectDevices(void)
++{
++    SDL_AddAudioDevice(SDL_FALSE, DEFAULT_OUTPUT_DEVNAME, NULL, (void *)0x1);
++}
++
++static SDL_bool MRAUDIO_Init(SDL_AudioDriverImpl *impl)
++{
++    if (access(MRAUDIO_DEV, W_OK) != 0) {
++        return SDL_FALSE;
++    }
++    impl->OpenDevice = MRAUDIO_OpenDevice;
++    impl->ThreadInit = MRAUDIO_ThreadInit;
++    impl->WaitDevice = MRAUDIO_WaitDevice;
++    impl->PlayDevice = MRAUDIO_PlayDevice;
++    impl->GetDeviceBuf = MRAUDIO_GetDeviceBuf;
++    impl->CloseDevice = MRAUDIO_CloseDevice;
++    impl->DetectDevices = MRAUDIO_DetectDevices;
++    impl->OnlyHasDefaultOutputDevice = SDL_TRUE;
++    impl->SupportsNonPow2Samples = SDL_TRUE;
++    return SDL_TRUE;
++}
++
++AudioBootStrap MRAUDIO_bootstrap = {
++    "mraudio", "MiSTer audio (/dev/MrAudio), paced by the core", MRAUDIO_Init, SDL_FALSE
++};
++
++#endif /* SDL_AUDIO_DRIVER_DISK && __LINUX__ */
++
++/* vi: set ts=4 sw=4 expandtab: */
+diff --git a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+index 4fe0b6a..9f03b5c 100644
+--- a/src/joystick/SDL_joystick.c
++++ b/src/joystick/SDL_joystick.c
+@@ -67,6 +67,9 @@ static SDL_JoystickDriver *SDL_joystick_drivers[] = {
+ #if defined(SDL_JOYSTICK_WINMM)
+     &SDL_WINMM_JoystickDriver,
+ #endif
++#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_VIDEO_DRIVER_DUMMY) && defined(__LINUX__)
++    &SDL_PINEDRA_JoystickDriver, /* MiSTer's joystick 0 from the Pinedra core: first, before the pads main grabs */
++#endif
+ #ifdef SDL_JOYSTICK_LINUX
+     &SDL_LINUX_JoystickDriver,
+ #endif
+@@ -2991,6 +2994,16 @@ SDL_bool SDL_ShouldIgnoreJoystick(const char *name, SDL_JoystickGUID guid)
+ 
+     SDL_GetJoystickGUIDInfo(guid, &vendor, &product, NULL, NULL);
+ 
++#if defined(SDL_JOYSTICK_VIRTUAL) && defined(SDL_VIDEO_DRIVER_DUMMY) && defined(__LINUX__)
++    /* Pinedra: with the core's input MiSTer's main holds the pads themselves, and nothing comes from
++     * them here but what they rested at when they were opened: a trigger at its end, which a game's
++     * "move an axis" takes for the axis moved (Descent 3 bound it, on a second controller). The pad
++     * a program gets is the core's, "MiSTer gamepad". PND_RAW_PADS=1 lists the others as before. */
++    if (SDL_PINEDRA_JoystickDriver.GetCount() > 0 && !SDL_GetHintBoolean("PND_RAW_PADS", SDL_FALSE)) {
++        return SDL_TRUE;
++    }
++#endif
++
+     /* Check the joystick blacklist */
+     if (SDL_VIDPIDInList(vendor, product, &blacklist_devices)) {
+         return SDL_TRUE;
+diff --git a/src/joystick/SDL_sysjoystick.h b/src/joystick/SDL_sysjoystick.h
+index 173650e..c50977f 100644
+--- a/src/joystick/SDL_sysjoystick.h
++++ b/src/joystick/SDL_sysjoystick.h
+@@ -245,6 +245,7 @@ extern SDL_JoystickDriver SDL_RAWINPUT_JoystickDriver;
+ extern SDL_JoystickDriver SDL_IOS_JoystickDriver;
+ extern SDL_JoystickDriver SDL_LINUX_JoystickDriver;
+ extern SDL_JoystickDriver SDL_VIRTUAL_JoystickDriver;
++extern SDL_JoystickDriver SDL_PINEDRA_JoystickDriver;
+ extern SDL_JoystickDriver SDL_WGI_JoystickDriver;
+ extern SDL_JoystickDriver SDL_WINDOWS_JoystickDriver;
+ extern SDL_JoystickDriver SDL_WINMM_JoystickDriver;
+diff --git a/src/joystick/virtual/SDL_pinedrajoystick.c b/src/joystick/virtual/SDL_pinedrajoystick.c
+new file mode 100644
+index 0000000..c03d2fa
+--- /dev/null
++++ b/src/joystick/virtual/SDL_pinedrajoystick.c
+@@ -0,0 +1,339 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "../../video/dummy/SDL_pinedra.h"
++
++#if defined(SDL_PINEDRA) && defined(SDL_JOYSTICK_VIRTUAL)
++
++/* MiSTer's joystick 0 as the Pinedra core passes it on (SDL_pinedrainput.c): a game controller
++ * with A B X Y, the shoulder buttons, Select and Start, the triggers L2 R2 and the sticks' presses
++ * L3 R3 as MiSTer maps them for the core (by their names in its CONF_STR since core 0.7.2; before,
++ * the triggers were ZL and ZR, which a player had to give their buttons in "Define buttons", and
++ * no stick was pressed), the d-pad as a hat and both sticks. MiSTer's other pads (core 1.6.0,
++ * players 2 to 6) come as such controllers too, "MiSTer gamepad 2" to "MiSTer gamepad 6", each added
++ * the first time it sends anything, with those of lower numbers not added yet before it, so that a
++ * controller's index is its player's (MiSTer numbers the pads by their first use): a game for one sees
++ * what it saw before. */
++
++#include "SDL_joystick.h"
++#include "../SDL_sysjoystick.h"
++#include "../SDL_joystick_c.h"
++
++#define PAD_NAME "MiSTer gamepad"
++static const char *const names[PND_PADS] = { PAD_NAME, "MiSTer gamepad 2", "MiSTer gamepad 3", "MiSTer gamepad 4",
++                                             "MiSTer gamepad 5", "MiSTer gamepad 6" };
++
++static int count;                   /* the devices: 0, then the pads 0 to count - 1 */
++static SDL_JoystickID instance[PND_PADS];
++static SDL_bool stick_dpad; /* PND_STICK_DPAD=1: the d-pad as main presses it for the left stick too */
++
++struct joystick_hwdata
++{
++    int pad;                        /* MiSTer's pad: 0 the first, up to 5 */
++    int updates;                    /* since it was opened */
++    Uint32 wake;                    /* pads 1 to 5: their buttons pressed before they were opened */
++};
++static struct joystick_hwdata hw[PND_PADS] = { { 0, 0, 0 }, { 1, 0, 0 }, { 2, 0, 0 }, { 3, 0, 0 }, { 4, 0, 0 },
++                                                { 5, 0, 0 } };
++
++static int PINEDRA_JoystickInit(void)
++{
++    const char *e = SDL_getenv("PND_STICK_DPAD");
++
++    stick_dpad = (e && e[0] == '1') ? SDL_TRUE : SDL_FALSE;
++    count = PND_InputOpen() ? 1 : 0;
++    if (count) {
++        instance[0] = SDL_GetNextJoystickInstanceID();
++        SDL_PrivateJoystickAdded(instance[0]);
++    }
++    return 0;
++}
++
++static int PINEDRA_JoystickGetCount(void)
++{
++    return count;
++}
++
++/* pads 1 to 5, once they have sent anything (PND_InputPoll reads the ring), and the lower ones not
++ * added yet before them */
++static void PINEDRA_JoystickDetect(void)
++{
++    int n, top = 0;
++    if (count < 1 || count >= PND_PADS) {
++        return;
++    }
++    PND_InputPoll();
++    for (n = count; n < PND_PADS; n++) {
++        if (PND_InputPadSeen(n)) {
++            top = n;
++        }
++    }
++    /* (the count first: SDL_PrivateJoystickAdded finds the device by asking the driver for its devices) */
++    while (count <= top) {
++        instance[count] = SDL_GetNextJoystickInstanceID();
++        count++;
++        SDL_PrivateJoystickAdded(instance[count - 1]);
++    }
++}
++
++static int pad_of(int device_index)
++{
++    return device_index > 0 && device_index < PND_PADS ? device_index : 0;
++}
++
++static const char *PINEDRA_JoystickGetDeviceName(int device_index)
++{
++    return names[pad_of(device_index)];
++}
++
++static const char *PINEDRA_JoystickGetDevicePath(int device_index)
++{
++    (void)device_index;
++    return NULL;
++}
++
++static int PINEDRA_JoystickGetDeviceSteamVirtualGamepadSlot(int device_index)
++{
++    (void)device_index;
++    return -1;
++}
++
++/* the player MiSTer counts the pad as (its first use), from 0 */
++static int PINEDRA_JoystickGetDevicePlayerIndex(int device_index)
++{
++    return pad_of(device_index);
++}
++
++static void PINEDRA_JoystickSetDevicePlayerIndex(int device_index, int player_index)
++{
++    (void)device_index;
++    (void)player_index;
++}
++
++static SDL_JoystickGUID PINEDRA_JoystickGetDeviceGUID(int device_index)
++{
++    (void)device_index;
++    return SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_VIRTUAL, 0, 0, 0, NULL, PAD_NAME, 'p', 0);
++}
++
++static SDL_JoystickID PINEDRA_JoystickGetDeviceInstanceID(int device_index)
++{
++    return instance[pad_of(device_index)];
++}
++
++static int PINEDRA_JoystickOpen(SDL_Joystick *joystick, int device_index)
++{
++    int n = pad_of(device_index);
++    joystick->hwdata = &hw[n];
++    joystick->hwdata->updates = 0;
++    joystick->hwdata->wake = n ? PND_InputPadOpened(n) : 0;
++    joystick->naxes = 4;
++    joystick->nbuttons = 12;
++    joystick->nhats = 1;
++    return 0;
++}
++
++static int PINEDRA_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
++{
++    (void)joystick;
++    (void)low_frequency_rumble;
++    (void)high_frequency_rumble;
++    return SDL_Unsupported();
++}
++
++static int PINEDRA_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble)
++{
++    (void)joystick;
++    (void)left_rumble;
++    (void)right_rumble;
++    return SDL_Unsupported();
++}
++
++static Uint32 PINEDRA_JoystickGetCapabilities(SDL_Joystick *joystick)
++{
++    (void)joystick;
++    return 0;
++}
++
++static int PINEDRA_JoystickSetLED(SDL_Joystick *joystick, Uint8 red, Uint8 green, Uint8 blue)
++{
++    (void)joystick;
++    (void)red;
++    (void)green;
++    (void)blue;
++    return SDL_Unsupported();
++}
++
++static int PINEDRA_JoystickSendEffect(SDL_Joystick *joystick, const void *data, int size)
++{
++    (void)joystick;
++    (void)data;
++    (void)size;
++    return SDL_Unsupported();
++}
++
++static int PINEDRA_JoystickSetSensorsEnabled(SDL_Joystick *joystick, SDL_bool enabled)
++{
++    (void)joystick;
++    (void)enabled;
++    return SDL_Unsupported();
++}
++
++static Sint16 axis(Sint8 v)
++{
++    return (Sint16)((int)v * 32767 / 127);
++}
++
++/* MiSTer's main program presses the d-pad too when the left stick passes its dpad_threshold
++ * (MiSTer.ini, 50 % by default; for the cores that know only the d-pad), into the same bit as the
++ * d-pad's own press: a direction the left stick points beyond STICK_DPAD (below main's threshold
++ * after its dead zone) is the stick's alone, so a game sees the two apart (a stick that strafes
++ * and a d-pad that turns would otherwise do both at once). The d-pad's other directions stay. A
++ * game that reads only the d-pad keeps main's presses with PND_STICK_DPAD=1 (its run.sh). */
++#define STICK_DPAD 32
++
++static void PINEDRA_JoystickUpdate(SDL_Joystick *joystick)
++{
++    const PND_PadState *p;
++    Uint32 buttons, dpad;
++    Uint8 hat = SDL_HAT_CENTERED;
++    int i;
++
++    PND_InputPoll();
++    p = PND_InputPadN(joystick->hwdata ? joystick->hwdata->pad : 0);
++    buttons = p->buttons;
++    /* pads 1 to 5: the buttons pressed before it was opened (its first press made it appear): released
++     * at the opening's own update (SDL_JoystickOpen calls this before a game controller listens),
++     * pressed at the next, then as they are */
++    if (joystick->hwdata && joystick->hwdata->wake) {
++        if (joystick->hwdata->updates == 0) {
++            buttons &= ~joystick->hwdata->wake;
++        } else {
++            buttons |= joystick->hwdata->wake;
++            joystick->hwdata->wake = 0;
++        }
++    }
++    if (joystick->hwdata) {
++        joystick->hwdata->updates++;
++    }
++    for (i = 0; i < 12; i++) {
++        SDL_PrivateJoystickButton(joystick, (Uint8)i, ((buttons >> (4 + i)) & 1) ? SDL_PRESSED : SDL_RELEASED);
++    }
++    dpad = buttons;
++    if (!stick_dpad) {
++        if (p->lx > STICK_DPAD) dpad &= ~1u;
++        if (p->lx < -STICK_DPAD) dpad &= ~2u;
++        if (p->ly > STICK_DPAD) dpad &= ~4u;
++        if (p->ly < -STICK_DPAD) dpad &= ~8u;
++    }
++    if (dpad & 8) hat |= SDL_HAT_UP;
++    if (dpad & 4) hat |= SDL_HAT_DOWN;
++    if (dpad & 2) hat |= SDL_HAT_LEFT;
++    if (dpad & 1) hat |= SDL_HAT_RIGHT;
++    SDL_PrivateJoystickHat(joystick, 0, hat);
++    SDL_PrivateJoystickAxis(joystick, 0, axis(p->lx));
++    SDL_PrivateJoystickAxis(joystick, 1, axis(p->ly));
++    SDL_PrivateJoystickAxis(joystick, 2, axis(p->rx));
++    SDL_PrivateJoystickAxis(joystick, 3, axis(p->ry));
++}
++
++static void PINEDRA_JoystickClose(SDL_Joystick *joystick)
++{
++    joystick->hwdata = NULL;
++}
++
++static void PINEDRA_JoystickQuit(void)
++{
++    count = 0;
++}
++
++static SDL_bool PINEDRA_JoystickGetGamepadMapping(int device_index, SDL_GamepadMapping *out)
++{
++    (void)device_index;
++    out->a.kind = EMappingKind_Button;
++    out->a.target = 0;
++    out->b.kind = EMappingKind_Button;
++    out->b.target = 1;
++    out->x.kind = EMappingKind_Button;
++    out->x.target = 2;
++    out->y.kind = EMappingKind_Button;
++    out->y.target = 3;
++    out->leftshoulder.kind = EMappingKind_Button;
++    out->leftshoulder.target = 4;
++    out->rightshoulder.kind = EMappingKind_Button;
++    out->rightshoulder.target = 5;
++    out->lefttrigger.kind = EMappingKind_Button;
++    out->lefttrigger.target = 8;
++    out->righttrigger.kind = EMappingKind_Button;
++    out->righttrigger.target = 9;
++    out->leftstick.kind = EMappingKind_Button;
++    out->leftstick.target = 10;
++    out->rightstick.kind = EMappingKind_Button;
++    out->rightstick.target = 11;
++    out->back.kind = EMappingKind_Button;
++    out->back.target = 6;
++    out->start.kind = EMappingKind_Button;
++    out->start.target = 7;
++    out->dpup.kind = EMappingKind_Hat;
++    out->dpup.target = SDL_HAT_UP;
++    out->dpdown.kind = EMappingKind_Hat;
++    out->dpdown.target = SDL_HAT_DOWN;
++    out->dpleft.kind = EMappingKind_Hat;
++    out->dpleft.target = SDL_HAT_LEFT;
++    out->dpright.kind = EMappingKind_Hat;
++    out->dpright.target = SDL_HAT_RIGHT;
++    out->leftx.kind = EMappingKind_Axis;
++    out->leftx.target = 0;
++    out->lefty.kind = EMappingKind_Axis;
++    out->lefty.target = 1;
++    out->rightx.kind = EMappingKind_Axis;
++    out->rightx.target = 2;
++    out->righty.kind = EMappingKind_Axis;
++    out->righty.target = 3;
++    return SDL_TRUE;
++}
++
++SDL_JoystickDriver SDL_PINEDRA_JoystickDriver = {
++    PINEDRA_JoystickInit,
++    PINEDRA_JoystickGetCount,
++    PINEDRA_JoystickDetect,
++    PINEDRA_JoystickGetDeviceName,
++    PINEDRA_JoystickGetDevicePath,
++    PINEDRA_JoystickGetDeviceSteamVirtualGamepadSlot,
++    PINEDRA_JoystickGetDevicePlayerIndex,
++    PINEDRA_JoystickSetDevicePlayerIndex,
++    PINEDRA_JoystickGetDeviceGUID,
++    PINEDRA_JoystickGetDeviceInstanceID,
++    PINEDRA_JoystickOpen,
++    PINEDRA_JoystickRumble,
++    PINEDRA_JoystickRumbleTriggers,
++    PINEDRA_JoystickGetCapabilities,
++    PINEDRA_JoystickSetLED,
++    PINEDRA_JoystickSendEffect,
++    PINEDRA_JoystickSetSensorsEnabled,
++    PINEDRA_JoystickUpdate,
++    PINEDRA_JoystickClose,
++    PINEDRA_JoystickQuit,
++    PINEDRA_JoystickGetGamepadMapping
++};
++
++#endif /* SDL_PINEDRA && SDL_JOYSTICK_VIRTUAL */
++
++/* vi: set ts=4 sw=4 expandtab: */
+diff --git a/src/render/opengl/SDL_render_gl.c b/src/render/opengl/SDL_render_gl.c
+index 9c26619..17a41ac 100644
+--- a/src/render/opengl/SDL_render_gl.c
++++ b/src/render/opengl/SDL_render_gl.c
+@@ -873,6 +873,10 @@ static void GL_SetTextureScaleMode(SDL_Renderer *renderer, SDL_Texture *texture,
+         renderdata->glTexParameteri(textype, GL_TEXTURE_MAG_FILTER, glScaleMode);
+     }
+ #endif
++    /* Pinedra: the texture bound above is not the one the renderer believes bound; without this
++     * the next copy of the texture drawn last took this one (seen with sdl_2d_bench: sprites drawn
++     * with the texture whose scale mode was set last) */
++    renderdata->drawstate.texture = NULL;
+ }
+ 
+ static int GL_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
+diff --git a/src/timer/SDL_timer.c b/src/timer/SDL_timer.c
+index 8cba808..2d991eb 100644
+--- a/src/timer/SDL_timer.c
++++ b/src/timer/SDL_timer.c
+@@ -18,6 +18,9 @@
+      misrepresented as being the original software.
+   3. This notice may not be removed or altered from any source distribution.
+ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* sched_setaffinity */
++#endif
+ #include "../SDL_internal.h"
+ 
+ #include "SDL_timer.h"
+@@ -25,6 +28,11 @@
+ #include "SDL_atomic.h"
+ #include "SDL_cpuinfo.h"
+ #include "../thread/SDL_systhread.h"
++#include "../video/dummy/SDL_pinedra.h"
++
++#ifdef SDL_PINEDRA
++#include <sched.h>
++#endif
+ 
+ /* #define DEBUG_TIMERS */
+ 
+@@ -108,6 +116,15 @@ static int SDLCALL SDL_TimerThread(void *_data)
+     SDL_Timer *freelist_tail = NULL;
+     Uint32 tick, now, interval, delay;
+ 
++#ifdef SDL_PINEDRA
++    /* On core 1 with the audio thread (SDL_mraudio.c) to start with, moved like it by the driver.
++     * Serious Sam mixes its sound in a timer, which took 7 % of core 0 (2026-11-03). */
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    CPU_SET(1, &set);
++    sched_setaffinity(0, sizeof(set), &set);
++#endif
++
+     /* Threaded timer loop:
+      *  1. Queue timers added by other threads
+      *  2. Handle any timers that should dispatch this cycle
+diff --git a/src/video/SDL_sysvideo.h b/src/video/SDL_sysvideo.h
+index 344efec..345e9ff 100644
+--- a/src/video/SDL_sysvideo.h
++++ b/src/video/SDL_sysvideo.h
+@@ -474,6 +474,7 @@ extern VideoBootStrap RPI_bootstrap;
+ extern VideoBootStrap KMSDRM_bootstrap;
+ extern VideoBootStrap KMSDRM_LEGACY_bootstrap;
+ extern VideoBootStrap DUMMY_bootstrap;
++extern VideoBootStrap PINEDRA_bootstrap;
+ extern VideoBootStrap DUMMY_evdev_bootstrap;
+ extern VideoBootStrap Wayland_bootstrap;
+ extern VideoBootStrap NACL_bootstrap;
+diff --git a/src/video/SDL_video.c b/src/video/SDL_video.c
+index a593e21..14656d7 100644
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -143,6 +143,9 @@ static VideoBootStrap *bootstrap[] = {
+ #ifdef SDL_VIDEO_DRIVER_OFFSCREEN
+     &OFFSCREEN_bootstrap,
+ #endif
++#if defined(SDL_VIDEO_DRIVER_DUMMY) && defined(__LINUX__)
++    &PINEDRA_bootstrap,
++#endif
+ #ifdef SDL_VIDEO_DRIVER_DUMMY
+     &DUMMY_bootstrap,
+ #ifdef SDL_INPUT_LINUXEV
+@@ -2361,6 +2364,23 @@ void SDL_SetWindowSize(SDL_Window *window, int w, int h)
+     window->windowed.h = h;
+ 
+     if (window->flags & SDL_WINDOW_FULLSCREEN) {
++#if defined(SDL_VIDEO_DRIVER_DUMMY) && defined(__LINUX__)
++        /* Pinedra's screen shows a frame of any size (the core scales it to the output), so a
++         * fullscreen window takes the size asked for, as a window without the flag does: the size
++         * becomes a display mode and the window's fullscreen mode (Pinedra SDK issue 11). SDL
++         * elsewhere keeps a fullscreen window at the display mode it has. */
++        if (SDL_strcmp(_this->name, "pinedra") == 0 &&
++            (window->flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != SDL_WINDOW_FULLSCREEN_DESKTOP) {
++            SDL_VideoDisplay *display = SDL_GetDisplayForWindow(window);
++            if (display) {
++                SDL_DisplayMode mode = display->desktop_mode;
++                mode.w = w;
++                mode.h = h;
++                SDL_AddDisplayMode(display, &mode);
++                window->fullscreen_mode = mode;
++            }
++        }
++#endif
+         if (FULLSCREEN_VISIBLE(window) && (window->flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != SDL_WINDOW_FULLSCREEN_DESKTOP) {
+             window->last_fullscreen_flags = 0;
+             SDL_UpdateFullscreenMode(window, SDL_TRUE);
+diff --git a/src/video/dummy/SDL_pinedra.h b/src/video/dummy/SDL_pinedra.h
+new file mode 100644
+index 0000000..3e0ce63
+--- /dev/null
++++ b/src/video/dummy/SDL_pinedra.h
+@@ -0,0 +1,67 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++
++/* The Pinedra GPU on the MiSTer (DE10-Nano): video through the Pinedra
++ * OpenGL library, keyboard, mouse and joystick 0 through the core's input
++ * ring (MiSTer's main program grabs every input device and passes them to
++ * the core; the core writes the events into DDR, doc/CORE.md §6 of the
++ * Pinedra GPU). */
++
++#ifndef SDL_pinedra_h_
++#define SDL_pinedra_h_
++
++#include "../../SDL_internal.h"
++#include "SDL_hints.h"
++#include "SDL_video.h"
++#include "SDL_events.h"
++
++#if defined(SDL_VIDEO_DRIVER_DUMMY) && defined(__LINUX__)
++#define SDL_PINEDRA 1
++
++typedef struct
++{
++    Uint32 buttons; /* the core's joystick_0: [0] right [1] left [2] down [3] up, [4..15] A B X Y L R Select Start L2 R2 L3 R3 */
++    Sint8 lx, ly, rx, ry;
++} PND_PadState;
++
++/* 0: no Pinedra core, 2: the core without input, 3 and up: with input */
++extern int PND_CoreVersion(void);
++/* maps the control block; SDL_TRUE when the core passes input on */
++extern SDL_bool PND_InputOpen(void);
++extern void PND_InputClose(void);
++/* new events: keys, mouse and text to SDL (to `window`, when the video driver is Pinedra's), the
++   pad's state kept for the joystick driver */
++extern void PND_InputPoll(void);
++extern const PND_PadState *PND_InputPad(void);
++/* MiSTer's pads, players 1 to 6: pad 0 the one above; pads 1 to 5 from core 1.6.0 on (ring types 5 to
++   14, a pad's buttons and each of its sticks an event): pad n's state, and whether it has sent
++   anything since the program started (the joystick driver adds it then) */
++#define PND_PADS 6
++extern const PND_PadState *PND_InputPadN(int n);
++extern SDL_bool PND_InputPadSeen(int n);
++/* the joystick driver opens pad n (1 to 5): the buttons pressed since it was first seen until now
++   (each once; the opening's own update would take a press held then as the initial state, and a
++   short one may be over by then) */
++extern Uint32 PND_InputPadOpened(int n);
++extern SDL_Window *PND_input_window;
++
++#endif
++#endif /* SDL_pinedra_h_ */
+diff --git a/src/video/dummy/SDL_pinedrainput.c b/src/video/dummy/SDL_pinedrainput.c
+new file mode 100644
+index 0000000..07e2f42
+--- /dev/null
++++ b/src/video/dummy/SDL_pinedrainput.c
+@@ -0,0 +1,573 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_pinedra.h"
++
++#ifdef SDL_PINEDRA
++
++/* The input ring of the Pinedra core (input_bridge.sv), in the control block at 0x3100_0000:
++ *   +0x0010  [31:0] "PNDR", [63:32] version (3 and up: input)
++ *   +0x2000  [31:0] events written (n)
++ *   +0x2800  256 entries; event i at +0x2800 + 8 * (i mod 256):
++ *            [63:48] i mod 65536, [47:44] type, [31:0] payload
++ * Types: 1 key (hps_io's ps2_key[9:0]: [9] pressed, [8] E0 prefix, [7:0] PS/2 set 2 code),
++ * 2 mouse packet ([7:0] PS/2 status, [15:8] dx, [23:16] dy (up positive), [31:24] wheel (towards
++ * the user positive)),
++ * 3 joystick 0 buttons, 4 joystick 0 sticks ([7:0] left x, [15:8] left y, [23:16] right x,
++ * [31:24] right y, -127..127). The core writes an entry before the count. */
++
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "../../events/SDL_keyboard_c.h"
++#include "../../events/SDL_mouse_c.h"
++
++#define PND_CTRL 0x31000000u
++#define PND_CTRL_SIZE 0x3000u
++
++SDL_Window *PND_input_window = NULL;
++
++static volatile Uint32 *ctl = NULL;
++static int version = -1;
++static Uint32 next;           /* the next event to read */
++static Uint8 mouse_buttons;
++static PND_PadState pad;
++static PND_PadState more[PND_PADS]; /* MiSTer's pads 1 to 5 (core 1.6.0), at their numbers ([0] unused) */
++static SDL_bool more_seen[PND_PADS];  /* it has sent an event since the program started */
++static SDL_bool more_open[PND_PADS];  /* the joystick driver has opened it */
++static Uint32 more_wake[PND_PADS];    /* the buttons pressed until then */
++
++static const SDL_Scancode set2[0x85] = {
++    [0x01] = SDL_SCANCODE_F9, [0x03] = SDL_SCANCODE_F5, [0x04] = SDL_SCANCODE_F3, [0x05] = SDL_SCANCODE_F1,
++    [0x06] = SDL_SCANCODE_F2, [0x07] = SDL_SCANCODE_F12, [0x09] = SDL_SCANCODE_F10, [0x0A] = SDL_SCANCODE_F8,
++    [0x0B] = SDL_SCANCODE_F6, [0x0C] = SDL_SCANCODE_F4, [0x0D] = SDL_SCANCODE_TAB, [0x0E] = SDL_SCANCODE_GRAVE,
++    [0x11] = SDL_SCANCODE_LALT, [0x12] = SDL_SCANCODE_LSHIFT, [0x14] = SDL_SCANCODE_LCTRL, [0x15] = SDL_SCANCODE_Q,
++    [0x16] = SDL_SCANCODE_1, [0x1A] = SDL_SCANCODE_Z, [0x1B] = SDL_SCANCODE_S, [0x1C] = SDL_SCANCODE_A,
++    [0x1D] = SDL_SCANCODE_W, [0x1E] = SDL_SCANCODE_2, [0x21] = SDL_SCANCODE_C, [0x22] = SDL_SCANCODE_X,
++    [0x23] = SDL_SCANCODE_D, [0x24] = SDL_SCANCODE_E, [0x25] = SDL_SCANCODE_4, [0x26] = SDL_SCANCODE_3,
++    [0x29] = SDL_SCANCODE_SPACE, [0x2A] = SDL_SCANCODE_V, [0x2B] = SDL_SCANCODE_F, [0x2C] = SDL_SCANCODE_T,
++    [0x2D] = SDL_SCANCODE_R, [0x2E] = SDL_SCANCODE_5, [0x31] = SDL_SCANCODE_N, [0x32] = SDL_SCANCODE_B,
++    [0x33] = SDL_SCANCODE_H, [0x34] = SDL_SCANCODE_G, [0x35] = SDL_SCANCODE_Y, [0x36] = SDL_SCANCODE_6,
++    [0x3A] = SDL_SCANCODE_M, [0x3B] = SDL_SCANCODE_J, [0x3C] = SDL_SCANCODE_U, [0x3D] = SDL_SCANCODE_7,
++    [0x3E] = SDL_SCANCODE_8, [0x41] = SDL_SCANCODE_COMMA, [0x42] = SDL_SCANCODE_K, [0x43] = SDL_SCANCODE_I,
++    [0x44] = SDL_SCANCODE_O, [0x45] = SDL_SCANCODE_0, [0x46] = SDL_SCANCODE_9, [0x49] = SDL_SCANCODE_PERIOD,
++    [0x4A] = SDL_SCANCODE_SLASH, [0x4B] = SDL_SCANCODE_L, [0x4C] = SDL_SCANCODE_SEMICOLON, [0x4D] = SDL_SCANCODE_P,
++    [0x4E] = SDL_SCANCODE_MINUS, [0x51] = SDL_SCANCODE_INTERNATIONAL1, [0x52] = SDL_SCANCODE_APOSTROPHE,
++    [0x54] = SDL_SCANCODE_LEFTBRACKET, [0x55] = SDL_SCANCODE_EQUALS, [0x58] = SDL_SCANCODE_CAPSLOCK,
++    [0x59] = SDL_SCANCODE_RSHIFT, [0x5A] = SDL_SCANCODE_RETURN, [0x5B] = SDL_SCANCODE_RIGHTBRACKET,
++    [0x5D] = SDL_SCANCODE_BACKSLASH, [0x61] = SDL_SCANCODE_NONUSBACKSLASH, [0x66] = SDL_SCANCODE_BACKSPACE,
++    [0x69] = SDL_SCANCODE_KP_1, [0x6A] = SDL_SCANCODE_INTERNATIONAL3, [0x6B] = SDL_SCANCODE_KP_4,
++    [0x6C] = SDL_SCANCODE_KP_7, [0x70] = SDL_SCANCODE_KP_0, [0x71] = SDL_SCANCODE_KP_PERIOD, [0x72] = SDL_SCANCODE_KP_2,
++    [0x73] = SDL_SCANCODE_KP_5, [0x74] = SDL_SCANCODE_KP_6, [0x75] = SDL_SCANCODE_KP_8, [0x76] = SDL_SCANCODE_ESCAPE,
++    [0x77] = SDL_SCANCODE_NUMLOCKCLEAR, [0x78] = SDL_SCANCODE_F11, [0x79] = SDL_SCANCODE_KP_PLUS,
++    [0x7A] = SDL_SCANCODE_KP_3, [0x7B] = SDL_SCANCODE_KP_MINUS, [0x7C] = SDL_SCANCODE_KP_MULTIPLY,
++    [0x7D] = SDL_SCANCODE_KP_9, [0x7E] = SDL_SCANCODE_SCROLLLOCK, [0x83] = SDL_SCANCODE_F7,
++    [0x84] = SDL_SCANCODE_SYSREQ,   /* Alt + Print Screen on a keyboard of its own */
++};
++
++/* after an E0 prefix */
++static const SDL_Scancode set2_e0[0x80] = {
++    [0x11] = SDL_SCANCODE_RALT, [0x14] = SDL_SCANCODE_RCTRL, [0x15] = SDL_SCANCODE_AUDIOPREV,
++    [0x1F] = SDL_SCANCODE_LGUI, [0x21] = SDL_SCANCODE_VOLUMEDOWN, [0x23] = SDL_SCANCODE_MUTE,
++    [0x27] = SDL_SCANCODE_RGUI, [0x2F] = SDL_SCANCODE_APPLICATION, [0x32] = SDL_SCANCODE_VOLUMEUP,
++    [0x34] = SDL_SCANCODE_AUDIOPLAY, [0x3B] = SDL_SCANCODE_AUDIOSTOP, [0x4A] = SDL_SCANCODE_KP_DIVIDE,
++    [0x4D] = SDL_SCANCODE_AUDIONEXT, [0x5A] = SDL_SCANCODE_KP_ENTER, [0x69] = SDL_SCANCODE_END,
++    [0x6B] = SDL_SCANCODE_LEFT, [0x6C] = SDL_SCANCODE_HOME, [0x70] = SDL_SCANCODE_INSERT,
++    [0x71] = SDL_SCANCODE_DELETE, [0x72] = SDL_SCANCODE_DOWN, [0x74] = SDL_SCANCODE_RIGHT,
++    [0x75] = SDL_SCANCODE_UP, [0x77] = SDL_SCANCODE_PAUSE, [0x7A] = SDL_SCANCODE_PAGEDOWN,
++    [0x7C] = SDL_SCANCODE_PRINTSCREEN, [0x7D] = SDL_SCANCODE_PAGEUP,
++};
++
++/* text of a key on a US layout: unshifted, shifted */
++static const char *us_text(SDL_Scancode sc, SDL_bool shift)
++{
++    static const char *const digits[2] = { "1234567890", "!@#$%^&*()" };
++    static char buf[2];
++    char c = 0;
++    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
++        c = (char)((shift ? 'A' : 'a') + (sc - SDL_SCANCODE_A));
++    } else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0) {
++        c = digits[shift][sc - SDL_SCANCODE_1];
++    } else if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9) {
++        c = (char)('1' + (sc - SDL_SCANCODE_KP_1));
++    } else {
++        switch (sc) {
++        case SDL_SCANCODE_SPACE: c = ' '; break;
++        case SDL_SCANCODE_MINUS: c = shift ? '_' : '-'; break;
++        case SDL_SCANCODE_EQUALS: c = shift ? '+' : '='; break;
++        case SDL_SCANCODE_LEFTBRACKET: c = shift ? '{' : '['; break;
++        case SDL_SCANCODE_RIGHTBRACKET: c = shift ? '}' : ']'; break;
++        case SDL_SCANCODE_BACKSLASH: c = shift ? '|' : '\\'; break;
++        case SDL_SCANCODE_SEMICOLON: c = shift ? ':' : ';'; break;
++        case SDL_SCANCODE_APOSTROPHE: c = shift ? '"' : '\''; break;
++        case SDL_SCANCODE_GRAVE: c = shift ? '~' : '`'; break;
++        case SDL_SCANCODE_COMMA: c = shift ? '<' : ','; break;
++        case SDL_SCANCODE_PERIOD: c = shift ? '>' : '.'; break;
++        case SDL_SCANCODE_SLASH: c = shift ? '?' : '/'; break;
++        case SDL_SCANCODE_KP_0: c = '0'; break;
++        case SDL_SCANCODE_KP_PERIOD: c = '.'; break;
++        case SDL_SCANCODE_KP_DIVIDE: c = '/'; break;
++        case SDL_SCANCODE_KP_MULTIPLY: c = '*'; break;
++        case SDL_SCANCODE_KP_MINUS: c = '-'; break;
++        case SDL_SCANCODE_KP_PLUS: c = '+'; break;
++        default: break;
++        }
++    }
++    if (!c) {
++        return NULL;
++    }
++    buf[0] = c;
++    buf[1] = 0;
++    return buf;
++}
++
++int PND_CoreVersion(void)
++{
++    if (version < 0) {
++        int fd = open("/dev/mem", O_RDONLY | O_SYNC);
++        version = 0;
++        if (fd >= 0) {
++            volatile Uint32 *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, PND_CTRL);
++            if (p != MAP_FAILED) {
++                if (p[0x10 / 4] == 0x52444E50u) {
++                    version = (int)p[0x14 / 4];
++                }
++                munmap((void *)p, 4096);
++            }
++            close(fd);
++        }
++    }
++    return version;
++}
++
++SDL_bool PND_InputOpen(void)
++{
++    int fd;
++    void *p;
++    if (ctl) {
++        return SDL_TRUE;
++    }
++    if (PND_CoreVersion() < 3) {
++        return SDL_FALSE;
++    }
++    fd = open("/dev/mem", O_RDONLY | O_SYNC);
++    if (fd < 0) {
++        return SDL_FALSE;
++    }
++    p = mmap(NULL, PND_CTRL_SIZE, PROT_READ, MAP_SHARED, fd, PND_CTRL);
++    close(fd);
++    if (p == MAP_FAILED) {
++        return SDL_FALSE;
++    }
++    ctl = p;
++    /* only what happens from now on; right after a core load the count in memory is still the
++     * last core's, until the first event (PND_InputPoll then starts over) */
++    next = ctl[0x2000 / 4];
++    mouse_buttons = 0;
++    SDL_zero(pad);
++    SDL_zero(more);
++    SDL_zero(more_seen);
++    SDL_zero(more_open);
++    SDL_zero(more_wake);
++    return SDL_TRUE;
++}
++
++void PND_InputClose(void)
++{
++    if (ctl) {
++        munmap((void *)ctl, PND_CTRL_SIZE);
++        ctl = NULL;
++    }
++}
++
++const PND_PadState *PND_InputPad(void)
++{
++    return &pad;
++}
++
++const PND_PadState *PND_InputPadN(int n)
++{
++    return n > 0 && n < PND_PADS ? &more[n] : &pad;
++}
++
++SDL_bool PND_InputPadSeen(int n)
++{
++    return n > 0 && n < PND_PADS ? more_seen[n] : SDL_TRUE;
++}
++
++Uint32 PND_InputPadOpened(int n)
++{
++    Uint32 w;
++    if (n <= 0 || n >= PND_PADS) {
++        return 0;
++    }
++    w = more_wake[n];
++    more_open[n] = SDL_TRUE;
++    more_wake[n] = 0;
++    return w;
++}
++
++/* Alt + Print Screen: the driver's statistics overlay on or off for this program's run (the
++ * driver's pnd_gl_hud, 0.5.51: the frame rate's overlay on and off from the keyboard). The
++ * program sees neither press nor release. A driver without the call: the key goes to the
++ * program as before */
++static SDL_bool hud_key(SDL_Scancode sc, SDL_bool pressed)
++{
++    static int (*hud)(int);
++    static int (*keys)(void);
++    static int looked;
++    static SDL_bool held;               /* its press was taken: so is its release */
++    if (sc != SDL_SCANCODE_PRINTSCREEN && sc != SDL_SCANCODE_SYSREQ) {
++        return SDL_FALSE;
++    }
++    if (!pressed) {
++        SDL_bool was = held;
++        held = SDL_FALSE;
++        return was;
++    }
++    if (!(SDL_GetModState() & KMOD_ALT)) {
++        return SDL_FALSE;
++    }
++    if (!looked) {
++        void *lib = NULL;
++        looked = 1;
++        hud = (int (*)(int))dlsym(RTLD_DEFAULT, "pnd_gl_hud");
++        keys = (int (*)(void))dlsym(RTLD_DEFAULT, "pnd_gl_hud_keys");
++        if (!hud && (lib = dlopen("libGL.so.1", RTLD_LAZY | RTLD_NOLOAD)) != NULL) {
++            hud = (int (*)(int))dlsym(lib, "pnd_gl_hud"); /* the handle stays: the library does too */
++            keys = (int (*)(void))dlsym(lib, "pnd_gl_hud_keys");
++        }
++    }
++    if (!hud) {
++        return SDL_FALSE;
++    }
++    /* a driver from 0.5.54 on reads the key from the core's input ring itself (every program has it,
++     * those without SDL too): kept from the program here, no second toggle */
++    if (!keys || !keys()) {
++        hud(-1);
++    }
++    held = SDL_TRUE;
++    return SDL_TRUE;
++}
++
++static void key_event(Uint32 p)
++{
++    SDL_Scancode sc;
++    Uint8 code = (Uint8)p;
++    SDL_bool pressed = (p >> 9) & 1;
++    if ((p >> 8) & 1) {
++        sc = (code < SDL_arraysize(set2_e0)) ? set2_e0[code] : SDL_SCANCODE_UNKNOWN;
++    } else {
++        sc = (code < SDL_arraysize(set2)) ? set2[code] : SDL_SCANCODE_UNKNOWN;
++    }
++    if (sc == SDL_SCANCODE_UNKNOWN) {
++        return;
++    }
++    if (hud_key(sc, pressed)) {
++        return;
++    }
++    if (sc == SDL_SCANCODE_PAUSE) { /* the core reports Pause only pressed */
++        SDL_SendKeyboardKey(SDL_PRESSED, sc);
++        SDL_SendKeyboardKey(SDL_RELEASED, sc);
++        return;
++    }
++    SDL_SendKeyboardKey(pressed ? SDL_PRESSED : SDL_RELEASED, sc);
++    if (pressed) {
++        SDL_Keymod mod = SDL_GetModState();
++        if (!(mod & (KMOD_CTRL | KMOD_LALT | KMOD_GUI))) {
++            SDL_bool shift = (mod & KMOD_SHIFT) ? SDL_TRUE : SDL_FALSE;
++            const char *t;
++            if ((mod & KMOD_CAPS) && sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
++                shift = !shift;
++            }
++            t = us_text(sc, shift);
++            if (t) {
++                SDL_SendKeyboardText(t);
++            }
++        }
++    }
++}
++
++static void mouse_event(Uint32 p)
++{
++    static const Uint8 sdl_button[3] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE };
++    SDL_Window *window = PND_input_window;
++    Uint8 s = (Uint8)p;
++    int dx = (int)((p >> 8) & 0xFF) - ((s & 0x10) ? 256 : 0);
++    int dy = (int)((p >> 16) & 0xFF) - ((s & 0x20) ? 256 : 0);
++    int wheel = (Sint8)(p >> 24);
++    int i;
++    if (dx || dy) {
++        SDL_SendMouseMotion(window, 0, 1, dx, -dy);
++    }
++    for (i = 0; i < 3; i++) {
++        if (((s ^ mouse_buttons) >> i) & 1) {
++            SDL_SendMouseButton(window, 0, ((s >> i) & 1) ? SDL_PRESSED : SDL_RELEASED, sdl_button[i]);
++        }
++    }
++    mouse_buttons = s & 7;
++    if (wheel) { /* PS/2 (IntelliMouse): positive towards the user; SDL: positive away */
++        SDL_SendMouseWheel(window, 0, 0.0f, (float)-wheel, SDL_MOUSEWHEEL_NORMAL);
++    }
++}
++
++/* The gamepad as keys and mouse, for a game that knows little of gamepads (PrBoom+: eight buttons,
++ * one stick, nothing in its menus). The game's start script names what each button presses:
++ *
++ *   PND_PAD_KEYS="a=space+return,b=lshift+backspace,x=wheeldown,y=wheelup,r=mouse1,start=escape,..."
++ *
++ * Inputs: a b x y l r select start l2 r2 l3 r3, the d-pad up down left right, the left stick's
++ * directions lsup lsdown lsleft lsright and the right one's rsup rsdown rsleft rsright (beyond
++ * half its way). Each presses one key or two (+ between them; SDL's scancode names with their
++ * spaces left out and in any case: space, return, escape, tab, backspace, lshift, lctrl, up, a,
++ * 1, f1, comma, period ...), a mouse button (mouse1 left, mouse2 right, mouse3 middle) or a step
++ * of the wheel (wheelup, wheeldown), while it is held and released with it.
++ *
++ *   PND_PAD_MOUSE="X[,Y]"   the right stick moves the mouse: X counts a second at full tilt
++ *                           across, Y up and down (0 or left out: none), beyond a dead zone of a
++ *                           fifth, the tilt squared (fine near the middle)
++ *
++ * The joystick device stays as it is: a game that reads it gets both, so the variables are for
++ * games that do not (or have it switched off). */
++#define PADK_IN 24
++static struct
++{
++    SDL_Scancode key[2];
++    Uint8 mouse; /* SDL's button, 0 none */
++    Sint8 wheel;
++    Uint8 set, down;
++} padk[PADK_IN];
++static int padk_on = -1;
++static float padm_x, padm_y, padm_rx, padm_ry;
++static Uint32 padm_last;
++
++static SDL_Scancode padk_scancode(const char *name, size_t len)
++{
++    static const struct
++    {
++        const char *name;
++        SDL_Scancode sc;
++    } more[] = {
++        { "lshift", SDL_SCANCODE_LSHIFT }, { "rshift", SDL_SCANCODE_RSHIFT }, { "lctrl", SDL_SCANCODE_LCTRL },
++        { "rctrl", SDL_SCANCODE_RCTRL }, { "lalt", SDL_SCANCODE_LALT }, { "ralt", SDL_SCANCODE_RALT },
++        { "comma", SDL_SCANCODE_COMMA }, { "period", SDL_SCANCODE_PERIOD }, { "enter", SDL_SCANCODE_RETURN },
++        { "esc", SDL_SCANCODE_ESCAPE }, { "pageup", SDL_SCANCODE_PAGEUP }, { "pagedown", SDL_SCANCODE_PAGEDOWN },
++        { "minus", SDL_SCANCODE_MINUS }, { "equals", SDL_SCANCODE_EQUALS }, { "grave", SDL_SCANCODE_GRAVE },
++    };
++    char n[32];
++    size_t i;
++    if (len >= sizeof(n)) {
++        return SDL_SCANCODE_UNKNOWN;
++    }
++    SDL_memcpy(n, name, len);
++    n[len] = 0;
++    for (i = 0; i < SDL_arraysize(more); i++) {
++        if (SDL_strcasecmp(n, more[i].name) == 0) {
++            return more[i].sc;
++        }
++    }
++    return SDL_GetScancodeFromName(n); /* "Space", "Return", "Up", "A", "F1" ...: any case */
++}
++
++static void padk_parse(void)
++{
++    static const char *names[PADK_IN] = { "a", "b", "x", "y", "l", "r", "select", "start", "l2", "r2", "l3", "r3",
++                                          "up", "down", "left", "right", "lsup", "lsdown", "lsleft", "lsright",
++                                          "rsup", "rsdown", "rsleft", "rsright" };
++    const char *e = SDL_getenv("PND_PAD_KEYS"), *m = SDL_getenv("PND_PAD_MOUSE");
++    padk_on = 0;
++    if (m) {
++        padm_x = (float)SDL_atof(m);
++        m = SDL_strchr(m, ',');
++        padm_y = m ? (float)SDL_atof(m + 1) : 0.0f;
++        padk_on = padm_x != 0.0f || padm_y != 0.0f;
++    }
++    while (e && *e) {
++        const char *eq = SDL_strchr(e, '='), *end = SDL_strchr(e, ',');
++        int i, k = 0;
++        if (!end) {
++            end = e + SDL_strlen(e);
++        }
++        if (eq && eq < end) {
++            for (i = 0; i < PADK_IN; i++) {
++                if (SDL_strlen(names[i]) == (size_t)(eq - e) && SDL_strncasecmp(e, names[i], (size_t)(eq - e)) == 0) {
++                    break;
++                }
++            }
++            if (i < PADK_IN) {
++                const char *v = eq + 1;
++                while (v < end) {
++                    const char *plus = v;
++                    size_t len;
++                    while (plus < end && *plus != '+') {
++                        plus++;
++                    }
++                    len = (size_t)(plus - v);
++                    if (len == 6 && SDL_strncasecmp(v, "mouse", 5) == 0 && v[5] >= '1' && v[5] <= '3') {
++                        static const Uint8 b[3] = { SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE };
++                        padk[i].mouse = b[v[5] - '1'];
++                    } else if (len == 7 && SDL_strncasecmp(v, "wheelup", 7) == 0) {
++                        padk[i].wheel = 1;
++                    } else if (len == 9 && SDL_strncasecmp(v, "wheeldown", 9) == 0) {
++                        padk[i].wheel = -1;
++                    } else if (k < 2) {
++                        padk[i].key[k] = padk_scancode(v, len);
++                        k += padk[i].key[k] != SDL_SCANCODE_UNKNOWN;
++                    }
++                    v = plus + 1;
++                }
++                padk[i].set = 1;
++                padk_on = 1;
++            }
++        }
++        e = *end ? end + 1 : end;
++    }
++}
++
++static void padk_poll(void)
++{
++    SDL_Window *window = PND_input_window;
++    int now[PADK_IN], i, k;
++    Uint32 t;
++    float x, y, dt;
++    if (padk_on < 0) {
++        padk_parse();
++    }
++    if (!padk_on || !window) {
++        return;
++    }
++    for (i = 0; i < 12; i++) {
++        now[i] = (pad.buttons >> (4 + i)) & 1;
++    }
++    /* the d-pad without what the left stick puts into it: MiSTer's main program presses the
++       d-pad's direction for a stick pushed that way (as SDL_pinedrajoystick.c leaves it out of
++       the hat), or the stick's direction would press the d-pad's keys as well as its own */
++    now[12] = ((pad.buttons >> 3) & 1) && !(pad.ly < -32), now[13] = ((pad.buttons >> 2) & 1) && !(pad.ly > 32);
++    now[14] = ((pad.buttons >> 1) & 1) && !(pad.lx < -32), now[15] = (pad.buttons & 1) && !(pad.lx > 32);
++    now[16] = pad.ly < -63, now[17] = pad.ly > 63, now[18] = pad.lx < -63, now[19] = pad.lx > 63;
++    now[20] = pad.ry < -63, now[21] = pad.ry > 63, now[22] = pad.rx < -63, now[23] = pad.rx > 63;
++    for (i = 0; i < PADK_IN; i++) {
++        if (!padk[i].set || now[i] == padk[i].down) {
++            continue;
++        }
++        padk[i].down = (Uint8)now[i];
++        for (k = 0; k < 2; k++) {
++            if (padk[i].key[k] != SDL_SCANCODE_UNKNOWN) {
++                SDL_SendKeyboardKey(now[i] ? SDL_PRESSED : SDL_RELEASED, padk[i].key[k]);
++            }
++        }
++        if (padk[i].mouse) {
++            SDL_SendMouseButton(window, 0, now[i] ? SDL_PRESSED : SDL_RELEASED, padk[i].mouse);
++        }
++        if (padk[i].wheel && now[i]) {
++            SDL_SendMouseWheel(window, 0, 0.0f, (float)padk[i].wheel, SDL_MOUSEWHEEL_NORMAL);
++        }
++    }
++    /* the right stick as mouse motion, by the time since the poll before (at most a tenth of a
++       second), the fractions kept */
++    t = SDL_GetTicks();
++    dt = padm_last ? (float)(t - padm_last) / 1000.0f : 0.0f;
++    padm_last = t ? t : 1;
++    if (dt > 0.1f) {
++        dt = 0.1f;
++    }
++    x = (float)pad.rx / 127.0f, y = (float)pad.ry / 127.0f;
++    x = SDL_fabsf(x) < 0.2f ? 0.0f : (x < 0 ? -1.0f : 1.0f) * (SDL_fabsf(x) - 0.2f) / 0.8f * (SDL_fabsf(x) - 0.2f) / 0.8f;
++    y = SDL_fabsf(y) < 0.2f ? 0.0f : (y < 0 ? -1.0f : 1.0f) * (SDL_fabsf(y) - 0.2f) / 0.8f * (SDL_fabsf(y) - 0.2f) / 0.8f;
++    padm_rx += x * padm_x * dt, padm_ry += y * padm_y * dt;
++    if (SDL_fabsf(padm_rx) >= 1.0f || SDL_fabsf(padm_ry) >= 1.0f) {
++        int dx = (int)padm_rx, dy = (int)padm_ry;
++        padm_rx -= (float)dx, padm_ry -= (float)dy;
++        SDL_SendMouseMotion(window, 0, 1, dx, dy);
++    }
++}
++
++void PND_InputPoll(void)
++{
++    Uint32 n;
++    if (!ctl) {
++        return;
++    }
++    n = ctl[0x2000 / 4];
++    if ((Sint32)(n - next) < 0) {
++        next = 0; /* the core was loaded since: its count starts over */
++    }
++    if (n - next > 256) {
++        next = n - 256; /* the oldest the ring still holds */
++    }
++    while (next != n) {
++        volatile const Uint32 *e = ctl + 0x2800 / 4 + 2 * (next & 255);
++        Uint32 p = e[0], h = e[1];
++        if ((h >> 16) != (next & 0xFFFF)) {
++            break; /* not in memory yet */
++        }
++        switch ((h >> 12) & 15) {
++        case 1:
++            if (PND_input_window) {
++                key_event(p);
++            }
++            break;
++        case 2:
++            if (PND_input_window) {
++                mouse_event(p);
++            }
++            break;
++        case 3:
++            pad.buttons = p;
++            break;
++        case 4:
++            pad.lx = (Sint8)p;
++            pad.ly = (Sint8)(p >> 8);
++            pad.rx = (Sint8)(p >> 16);
++            pad.ry = (Sint8)(p >> 24);
++            break;
++        case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: {
++            /* pads 1 to 5 (core 1.6.0): 3 + 2 n a pad's buttons, 4 + 2 n one of its sticks ([7:0] x,
++             * [15:8] y, [16] the right one) */
++            int t = (int)((h >> 12) & 15), k = (t - 3) / 2;
++            PND_PadState *q = &more[k];
++            if (t & 1) {
++                q->buttons = p;
++                if (!more_open[k]) {
++                    more_wake[k] |= p;
++                }
++            } else if (p & 0x10000) {
++                q->rx = (Sint8)p;
++                q->ry = (Sint8)(p >> 8);
++            } else {
++                q->lx = (Sint8)p;
++                q->ly = (Sint8)(p >> 8);
++            }
++            more_seen[k] = SDL_TRUE;
++            break;
++        }
++        default:
++            break;
++        }
++        next++;
++    }
++    padk_poll();
++}
++
++#endif /* SDL_PINEDRA */
++
++/* vi: set ts=4 sw=4 expandtab: */
+diff --git a/src/video/dummy/SDL_pinedravideo.c b/src/video/dummy/SDL_pinedravideo.c
+new file mode 100644
+index 0000000..47c1868
+--- /dev/null
++++ b/src/video/dummy/SDL_pinedravideo.c
+@@ -0,0 +1,338 @@
++/*
++  Simple DirectMedia Layer
++  Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
++
++  This software is provided 'as-is', without any express or implied
++  warranty.  In no event will the authors be held liable for any damages
++  arising from the use of this software.
++
++  Permission is granted to anyone to use this software for any purpose,
++  including commercial applications, and to alter it and redistribute it
++  freely, subject to the following restrictions:
++
++  1. The origin of this software must not be misrepresented; you must not
++     claim that you wrote the original software. If you use this software
++     in a product, an acknowledgment in the product documentation would be
++     appreciated but is not required.
++  2. Altered source versions must be plainly marked as such, and must not be
++     misrepresented as being the original software.
++  3. This notice may not be removed or altered from any source distribution.
++*/
++#include "SDL_pinedra.h"
++
++#ifdef SDL_PINEDRA
++
++/* The "pinedra" video driver: one display, one OpenGL context drawn by the Pinedra GPU through
++ * its OpenGL library (libGL.so.1 of the Pinedra driver: the GL functions plus pnd_gl_open,
++ * pnd_gl_resize, pnd_gl_swap_interval, pnd_gl_swap, pnd_gl_close, pnd_gl_get_proc), input from the core
++ * (SDL_pinedrainput.c). Chosen with SDL_VIDEODRIVER=pinedra, or with no SDL_VIDEODRIVER when the
++ * core is loaded. PND_MODE=WxH sets the desktop mode (default 1024x768). The context's
++ * framebuffer follows its window's size: a game that resizes its window or picks a fullscreen
++ * mode keeps its context, textures and state. The swap interval is the driver's vertical sync. */
++
++#include "SDL_video.h"
++#include "SDL_hints.h"
++#include "SDL_loadso.h"
++#include "../SDL_sysvideo.h"
++#include "../../events/SDL_keyboard_c.h"
++#include "../../events/SDL_mouse_c.h"
++
++#define PINEDRA_DRIVER_NAME "pinedra"
++
++static int (*pnd_gl_open)(int width, int height);
++static int (*pnd_gl_resize)(int width, int height); /* NULL: a libGL.so.1 without it */
++static void (*pnd_gl_swap_interval)(int interval);  /* likewise */
++static void (*pnd_gl_close)(void);
++static void (*pnd_gl_swap)(void);
++static void *(*pnd_gl_get_proc)(const char *name);
++static int swap_interval;
++static int gl_context;
++static int context_open; /* pnd_gl_open done, pnd_gl_close not yet */
++static SDL_Window *gl_window;  /* the context's window */
++static int fb_w, fb_h;         /* the size its framebuffer has, or was last asked for */
++
++/* a new size of the context's window (SDL_SetWindowSize, a fullscreen mode) for its framebuffer:
++   the frame being drawn takes it if nothing is drawn into it yet, else the next frame */
++static void sync_size(SDL_Window *window)
++{
++    if (!context_open || window != gl_window || !pnd_gl_resize || (window->w == fb_w && window->h == fb_h)) {
++        return;
++    }
++    pnd_gl_resize(window->w, window->h); /* a size the core cannot show keeps the framebuffer */
++    fb_w = window->w;
++    fb_h = window->h;
++}
++
++static int PINEDRA_Available(void)
++{
++    const char *envr = SDL_GetHint(SDL_HINT_VIDEODRIVER);
++    if (envr && SDL_strcmp(envr, PINEDRA_DRIVER_NAME) == 0) {
++        return 1;
++    }
++    return !envr && PND_CoreVersion() >= 2;
++}
++
++static int PINEDRA_SetRelativeMouseMode(SDL_bool enabled)
++{
++    (void)enabled;
++    return 0; /* the core's mouse is relative anyway */
++}
++
++static int PINEDRA_VideoInit(_THIS)
++{
++    /* the display modes a program can pick: Pinedra Collection's sizes (the guide's sharp ones on
++     * 1080p and 720p among them) and 1280 x 960; a fullscreen window also takes any other size it
++     * is given (SDL_SetWindowSize, SDL_video.c) */
++    static const int modes[][2] = { { 1920, 1080 }, { 1440, 1080 }, { 1280, 1024 }, { 1280, 960 }, { 1280, 720 },
++                                    { 1024, 768 }, { 960, 720 }, { 960, 540 }, { 800, 600 }, { 720, 540 },
++                                    { 640, 480 }, { 640, 360 }, { 480, 360 } };
++    SDL_DisplayMode mode;
++    const char *env = SDL_getenv("PND_MODE");
++    const char *hz = SDL_getenv("PND_HZ");
++    int w = 1024, h = 768, i, rate = hz ? SDL_atoi(hz) : 0;
++
++    if (PND_CoreVersion() < 2) {
++        return SDL_SetError("The Pinedra core is not loaded");
++    }
++    /* SDL's 2D renderer draws a line as GL lines, two triangles each on the GPU. Its default is
++     * every pixel of the line as a point of its own (Bresenham, the same pixels on every backend):
++     * a quad a pixel here, 500 lines across the window 150,000 of them and more than a frame's
++     * vertex buffer holds. A program or SDL_RENDER_LINE_METHOD in the environment still chooses. */
++    SDL_SetHintWithPriority(SDL_HINT_RENDER_LINE_METHOD, "2", SDL_HINT_DEFAULT);
++    if (env && SDL_sscanf(env, "%dx%d", &w, &h) != 2) {
++        w = 1024;
++        h = 768;
++    }
++    SDL_zero(mode);
++    mode.format = SDL_PIXELFORMAT_RGB888;
++    mode.w = w;
++    mode.h = h;
++    /* the frames a second the screen shows: 60, or the fixed rate the driver was asked for (PND_HZ,
++     * Pinedra Config's Frame rate: the driver sets the screen's mode for it and, under 45, shows
++     * every frame for two refreshes of twice the rate). A game that paces itself by this number
++     * (Yamagi Quake II with its own vsync on) then makes that many frames, not 60 */
++    mode.refresh_rate = rate >= 25 && rate <= 100 ? rate : 60;
++    if (SDL_AddBasicVideoDisplay(&mode) < 0) {
++        return -1;
++    }
++    SDL_AddDisplayMode(&_this->displays[0], &mode);
++    for (i = 0; i < (int)SDL_arraysize(modes); i++) {
++        mode.w = modes[i][0];
++        mode.h = modes[i][1];
++        SDL_AddDisplayMode(&_this->displays[0], &mode);
++    }
++    SDL_GetMouse()->SetRelativeMouseMode = PINEDRA_SetRelativeMouseMode;
++    if (!PND_InputOpen()) {
++        SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "pinedra: this core (version %d) passes no input on", PND_CoreVersion());
++    }
++    return 0;
++}
++
++static void PINEDRA_VideoQuit(_THIS)
++{
++    (void)_this;
++    PND_InputClose();
++}
++
++static int PINEDRA_SetDisplayMode(_THIS, SDL_VideoDisplay *display, SDL_DisplayMode *mode)
++{
++    (void)_this;
++    (void)display;
++    (void)mode;
++    return 0;
++}
++
++static void PINEDRA_PumpEvents(_THIS)
++{
++    (void)_this;
++    PND_InputPoll();
++    if (gl_window) {
++        sync_size(gl_window);
++    }
++}
++
++static void PINEDRA_SetWindowSize(_THIS, SDL_Window *window)
++{
++    (void)_this;
++    sync_size(window);
++}
++
++static int PINEDRA_CreateWindow(_THIS, SDL_Window *window)
++{
++    (void)_this;
++    PND_input_window = window;
++    SDL_SetMouseFocus(window);
++    SDL_SetKeyboardFocus(window);
++    return 0;
++}
++
++static void PINEDRA_DestroyWindow(_THIS, SDL_Window *window)
++{
++    (void)_this;
++    if (PND_input_window == window) {
++        PND_input_window = NULL;
++    }
++}
++
++static int PINEDRA_GL_LoadLibrary(_THIS, const char *path)
++{
++    void *handle;
++    if (!path) {
++        path = SDL_getenv("SDL_OPENGL_LIBRARY");
++    }
++    if (!path) {
++        path = "libGL.so.1";
++    }
++    handle = SDL_LoadObject(path);
++    if (!handle) {
++        return -1;
++    }
++    pnd_gl_open = (int (*)(int, int))SDL_LoadFunction(handle, "pnd_gl_open");
++    pnd_gl_resize = (int (*)(int, int))SDL_LoadFunction(handle, "pnd_gl_resize");
++    pnd_gl_swap_interval = (void (*)(int))SDL_LoadFunction(handle, "pnd_gl_swap_interval");
++    pnd_gl_close = (void (*)(void))SDL_LoadFunction(handle, "pnd_gl_close");
++    pnd_gl_swap = (void (*)(void))SDL_LoadFunction(handle, "pnd_gl_swap");
++    pnd_gl_get_proc = (void *(*)(const char *))SDL_LoadFunction(handle, "pnd_gl_get_proc");
++    if (!pnd_gl_open || !pnd_gl_close || !pnd_gl_swap || !pnd_gl_get_proc) {
++        SDL_UnloadObject(handle);
++        return SDL_SetError("%s is not the Pinedra OpenGL library", path);
++    }
++    _this->gl_config.dll_handle = handle;
++    SDL_strlcpy(_this->gl_config.driver_path, path, SDL_arraysize(_this->gl_config.driver_path));
++    return 0;
++}
++
++static void *PINEDRA_GL_GetProcAddress(_THIS, const char *proc)
++{
++    void *p = pnd_gl_get_proc(proc);
++    return p ? p : SDL_LoadFunction(_this->gl_config.dll_handle, proc);
++}
++
++static void PINEDRA_GL_UnloadLibrary(_THIS)
++{
++    /* a program that quits video without deleting its context (ioquake3) still gets the
++       context closed: the driver's copy thread stopped, the last frame black */
++    if (context_open) {
++        pnd_gl_close();
++        context_open = 0;
++        gl_window = NULL;
++    }
++    SDL_UnloadObject(_this->gl_config.dll_handle);
++    _this->gl_config.dll_handle = NULL;
++    pnd_gl_open = pnd_gl_resize = NULL;
++    pnd_gl_swap_interval = NULL;
++    pnd_gl_close = pnd_gl_swap = NULL;
++    pnd_gl_get_proc = NULL;
++}
++
++static SDL_GLContext PINEDRA_GL_CreateContext(_THIS, SDL_Window *window)
++{
++    (void)_this;
++    if (!pnd_gl_open(window->w, window->h)) {
++        SDL_SetError("pinedra: no context for %dx%d", window->w, window->h);
++        return NULL;
++    }
++    context_open = 1;
++    gl_window = window;
++    fb_w = window->w;
++    fb_h = window->h;
++    if (pnd_gl_swap_interval) {
++        pnd_gl_swap_interval(swap_interval);
++    }
++    return &gl_context;
++}
++
++static int PINEDRA_GL_MakeCurrent(_THIS, SDL_Window *window, SDL_GLContext context)
++{
++    (void)_this;
++    (void)window;
++    (void)context;
++    return 0;
++}
++
++static int PINEDRA_GL_SetSwapInterval(_THIS, int interval)
++{
++    (void)_this;
++    swap_interval = interval;
++    if (pnd_gl_swap_interval) {
++        pnd_gl_swap_interval(interval);
++    }
++    return 0;
++}
++
++static int PINEDRA_GL_GetSwapInterval(_THIS)
++{
++    (void)_this;
++    return swap_interval;
++}
++
++static int PINEDRA_GL_SwapWindow(_THIS, SDL_Window *window)
++{
++    (void)_this;
++    sync_size(window); /* for the next frame, if no other call saw the new size first */
++    pnd_gl_swap();
++    return 0;
++}
++
++static void PINEDRA_GL_DeleteContext(_THIS, SDL_GLContext context)
++{
++    (void)_this;
++    (void)context;
++    /* ioquake3's vid_restart quits video (the library unloaded, the context closed) and then
++       deletes its context of before */
++    if (context_open) {
++        pnd_gl_close();
++        context_open = 0;
++    }
++    gl_window = NULL;
++}
++
++static void PINEDRA_DeleteDevice(SDL_VideoDevice *device)
++{
++    SDL_free(device);
++}
++
++static SDL_VideoDevice *PINEDRA_CreateDevice(void)
++{
++    SDL_VideoDevice *device;
++
++    if (!PINEDRA_Available()) {
++        return NULL;
++    }
++    device = (SDL_VideoDevice *)SDL_calloc(1, sizeof(SDL_VideoDevice));
++    if (!device) {
++        SDL_OutOfMemory();
++        return NULL;
++    }
++    device->VideoInit = PINEDRA_VideoInit;
++    device->VideoQuit = PINEDRA_VideoQuit;
++    device->SetDisplayMode = PINEDRA_SetDisplayMode;
++    device->PumpEvents = PINEDRA_PumpEvents;
++    device->CreateSDLWindow = PINEDRA_CreateWindow;
++    device->SetWindowSize = PINEDRA_SetWindowSize;
++    device->DestroyWindow = PINEDRA_DestroyWindow;
++    /* no CreateWindowFramebuffer: SDL then shows a window's surface (SDL_GetWindowSurface,
++     * SDL_UpdateWindowSurface) through its renderer and a streaming texture, on the GPU; the
++     * dummy driver's hooks kept the pixels in memory and showed nothing (2026-11-10) */
++    device->GL_LoadLibrary = PINEDRA_GL_LoadLibrary;
++    device->GL_GetProcAddress = PINEDRA_GL_GetProcAddress;
++    device->GL_UnloadLibrary = PINEDRA_GL_UnloadLibrary;
++    device->GL_CreateContext = PINEDRA_GL_CreateContext;
++    device->GL_MakeCurrent = PINEDRA_GL_MakeCurrent;
++    device->GL_SetSwapInterval = PINEDRA_GL_SetSwapInterval;
++    device->GL_GetSwapInterval = PINEDRA_GL_GetSwapInterval;
++    device->GL_SwapWindow = PINEDRA_GL_SwapWindow;
++    device->GL_DeleteContext = PINEDRA_GL_DeleteContext;
++    device->free = PINEDRA_DeleteDevice;
++    return device;
++}
++
++VideoBootStrap PINEDRA_bootstrap = {
++    PINEDRA_DRIVER_NAME, "SDL video driver for the Pinedra GPU on the MiSTer",
++    PINEDRA_CreateDevice,
++    NULL /* no ShowMessageBox implementation */
++};
++
++#endif /* SDL_PINEDRA */
++
++/* vi: set ts=4 sw=4 expandtab: */

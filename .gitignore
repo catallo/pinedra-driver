@@ -1,0 +1,15 @@
+# the driver's builds (driver/Makefile)
+driver/build/
+# ports/runtime/build.sh's work directory, wherever it is put inside the checkout
+/work/
+# Python
+__pycache__/
+*.pyc
+# editors
+*.swp
+# a checkout of pinedra-gpu and the links to it (README.md, "Building")
+/gpu/
+/model
+/tests
+/tools
+/sim

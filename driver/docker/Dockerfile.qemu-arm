@@ -1,0 +1,7 @@
+# qemu-arm-static for running the driver's ARM builds (Cortex-A9, armhf) on an ARM64 or x86 host.
+# Some ARM64 cores (Cortex-X925, A725) have no AArch32, so ARM binaries need QEMU on them too.
+FROM debian:bullseye-slim
+RUN echo 'deb http://archive.debian.org/debian bullseye main' > /etc/apt/sources.list \
+    && apt-get -o Acquire::Check-Valid-Until=false update -qq \
+    && apt-get install -y -qq --no-install-recommends qemu-user-static > /dev/null \
+    && rm -rf /var/lib/apt/lists/*
