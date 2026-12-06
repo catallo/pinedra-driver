@@ -17,7 +17,10 @@ of the stack:
 - **[Pinedra Collection](https://github.com/pinedra-collection/collection)**: the launcher and the
   build recipes of the games, apps and demos that run on Pinedra GPU.
 
-Players install all of it together as a Pinedra GPU release.
+Pinedra GPU stands on its own: any program on the MiSTer's ARM can draw with the core and the driver,
+and the porters' guide in `sdk/docs/` says how. Pinedra Collection is one program that uses it, a
+collection of games, apps and demos with a launcher for players. Each Collection release ships a
+tested Pinedra GPU core and driver inside it, as a game ships its engine.
 
 ## What is here
 
@@ -61,8 +64,8 @@ ports/runtime/build.sh work gl             # libGL.so.1 and libGLU.so.1: work/ru
 ports/runtime/build.sh work                # the whole runtime: SDL2, its add-ons, OpenAL Soft, SDL 1.2
 ```
 
-To try a driver on a MiSTer, install a Pinedra GPU release and copy `work/runtime/lib/libGL.so.1` over
-the one in `/media/fat/pinedra/lib/`. Keep a copy of the file you replace: update_all or the offline
+To try a driver on a MiSTer with games that use it, install Pinedra Collection, which brings a core
+and a driver, and copy `work/runtime/lib/libGL.so.1` over the one in `/media/fat/pinedra/lib/`. Keep a copy of the file you replace: update_all or the offline
 installer's repair puts the released one back.
 
 ## Writing programs for Pinedra
