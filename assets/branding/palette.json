@@ -1,6 +1,6 @@
 {
   "name": "Pinedra Yellow Linework",
-  "status": "Approved by Sandro on 2026-11-04 for primary use; deployment not performed by this decision update",
+  "status": "Approved on 2026-11-04 for primary use; deployment not performed by this decision update",
   "primary_variant": "yellow-wireframe",
   "rejected_variants": ["white-facets-yellow-seams"],
   "rejection_note": "Do not use yellow lines over white filled faces, including as a fallback.",
