@@ -3,7 +3,9 @@
  * (rtl/core/scanout.sv: [8:0] periods of 25 MHz a line, [15:9] lines a field, signed), the rate
  * worked out again from doc/CORE.md section 7's timing, and the bounds checked: the line rate, the
  * back porches beyond the scanout's blanking, the fields' lines, which modes take which rates. Prints
- * the tables of the named systems (the entries as tb_scanout's +scanN= takes them). */
+ * the tables of the named systems (the entries as tb_scanout's +scanN= takes them). Both ways: half
+ * pixels at 15 kHz (cores from 1.6.3) and whole ones (older cores, whose 15 kHz lines must have an
+ * even number of periods). */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,15 +22,15 @@ static const struct { const char *name; int pp, px, lines, vse, hse, il, khz_lo1
     { "288p", 2, 801, 312, 293, 725, 0, 153, 160, 47, 53 },
 };
 
-static double worst[5];
+static double worst[2][5];             /* the most off within a mode's reach: whole pixels at 15 kHz, half too */
 
 static int sx(unsigned v, int bits) { return (int)(v & (1u << (bits - 1)) ? v - (1u << bits) : v); }
 
-static int check(double hz, int quiet)
+static int check(double hz, int half, int quiet)
 {
     uint16_t e[5];
     double got[5];
-    int bad = 0, mask = pnd_scan_table(hz, e, got), n = __builtin_popcount((unsigned)mask);
+    int bad = 0, mask = pnd_scan_table(hz, half, e, got), n = __builtin_popcount((unsigned)mask);
     for (int m = 0; m < 5; m++) {
         int ld = sx(e[m] & 0x1FF, 9), nd = sx(e[m] >> 9, 7);
         int lp = T[m].pp * T[m].px + ld, lines = T[m].lines + nd;
@@ -71,17 +73,22 @@ static int check(double hz, int quiet)
             printf("FAIL %.3f %s: %d pixels after the line sync\n", hz, T[m].name, bp_px);
             bad++;
         }
+        if (!half && T[m].pp == 2 && (ld & 1)) {        /* a core before 1.6.3: whole pixels at 15 kHz */
+            printf("FAIL %.3f %s: %d periods added to a line, half a pixel, for a core before 1.6.3\n", hz, T[m].name, ld);
+            bad++;
+        }
         if (ld < -256 || ld > 255 || nd < -64 || nd > 63) {
             printf("FAIL %.3f %s: entry out of the core's fields\n", hz, T[m].name);
             bad++;
         }
         /* inside the mode's reach the rate comes this near: within 0.01 at 15 kHz (the nearest pair
          * there is and scan.c's 0.002 for a line kept nearer), 0.02 at 31 kHz (whole pixels in a
-         * narrow band of line rates); the worst of each mode is printed at the end */
-        double tol = T[m].pp == 1 ? 0.02 : 0.01;
+         * narrow band of line rates), 0.03 with whole pixels at 15 kHz; the worst of each mode is
+         * printed at the end */
+        double tol = T[m].pp == 1 ? 0.02 : half ? 0.01 : 0.03;
         int inner = hz > T[m].lo + 1 && hz < T[m].hi - 1 && !(m == 0 && (hz < 53.2 || hz > 62.4));
-        if (e[m] && inner && fabs(r - hz) > worst[m])
-            worst[m] = fabs(r - hz);
+        if (e[m] && inner && fabs(r - hz) > worst[half][m])
+            worst[half][m] = fabs(r - hz);
         if (e[m] && fabs(r - hz) > tol && inner) {
             printf("FAIL %.3f %s: %.5f, %.5f off\n", hz, T[m].name, r, r - hz);
             bad++;
@@ -105,12 +112,14 @@ int main(void)
     int bad = 0;
     for (size_t i = 0; i < sizeof S / sizeof S[0]; i++) {
         printf("%s: %.4f\n", S[i].what, S[i].hz);
-        bad += check(S[i].hz, 0);
+        bad += check(S[i].hz, 1, 0);
+        printf("  with whole pixels at 15 kHz (a core before 1.6.3):\n");
+        bad += check(S[i].hz, 0, 0);
     }
     for (int k = 40000; k <= 70000; k++)
-        bad += check(k / 1000.0, 1);
+        bad += check(k / 1000.0, 1, 1) + check(k / 1000.0, 0, 1);
     for (int m = 0; m < 5; m++)
-        printf("%s: at most %.4f off within its reach\n", T[m].name, worst[m]);
+        printf("%s: at most %.4f off within its reach, %.4f with whole pixels\n", T[m].name, worst[1][m], worst[0][m]);
     printf(bad ? "scantest: %d failures\n" : "scantest: ok\n", bad);
     return bad != 0;
 }

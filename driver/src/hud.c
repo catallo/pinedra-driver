@@ -974,7 +974,7 @@ static void measure(double now)
     dev_status(g->dev, &frames, &cycles);
     if (frames != core_seen) {
         core_seen = frames;
-        core_acc += cycles / 1e5;
+        core_acc += cycles / (1e3 * dev_core_mhz(g->dev));
         core_n++;
     }
     if (now - t_mark >= 0.5e6 && acc_n) {

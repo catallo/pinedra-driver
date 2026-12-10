@@ -25,6 +25,33 @@ documentation or examples too, so a number always names one SDK. The core has it
 listed in each release's `VERSIONS` (a new core comes with a new driver version). The driver is
 still at 0.5: version 1.0.0 is the one that freezes `pinedra.h`.
 
+## 0.5.78 (2026-12-10)
+
+Core 1.6.3 with a steady picture at 15 kHz, portrait windows in shape on analog screens, the start
+animation without a black moment, and the GPU's clock from the core.
+
+- Core 1.6.3 and whole pixels at 15 kHz (0.5.77): with `pnd_gl_set_refresh` or `PND_SCAN_HZ`, a 15 kHz
+  line could be half a pixel longer than the mode's. Cores up to 1.6.2 can't show that: every other line
+  came out half a pixel aside on a CRT, so vertical edges wobbled at 480i and stood jagged at 240p. With
+  those cores the driver now keeps 15 kHz lines to whole pixels, and the rate comes within 0.03 Hz of the
+  one asked for (59.94 at 480i: 59.942). Core 1.6.3 shows the half pixels as they are and gets the nearer
+  rates. Thanks to kimchiman52, who found the wobble and traced it to its cause.
+- A window on end in a 4:3 frame on analog screens (0.5.76): a window taller than it is wide, up to 480
+  lines, is drawn unscaled in the middle of a 4:3 frame of its height, black at the sides. An analog screen
+  has no scaler and spread such a frame over its whole width: a vertical arcade game turned upright (360 x
+  480) came out far too wide there. Now it is 640 x 480 (480p at 31 kHz, 480i at 15 kHz, 640 x 240 with
+  `PND_240P`), the same on HDMI as before. The program sees its own window: its viewport, scissor and
+  pixel reads are unchanged. `PND_PORTRAIT=0` turns it off (`docs/06-environment.md`).
+- The start animation without a black moment (0.5.75): the TV's game mode, a fixed frame rate's screen
+  mode (`PND_HZ`) and FreeSync (`PND_VRR`) are set once the start animation has ended. They went out 1.5 s
+  after the start, and a TV goes black for a moment when it switches, which cut into the animation right
+  after the logo locked. Without the animation, 1.5 s after the start as before.
+- The GPU's clock from the core: a core can now say how fast its GPU runs (the control block's 0x58, top
+  16 bits). Every core so far leaves 0 there, which reads as 100 MHz. The driver turns the core's clock
+  counts into time with it: the longest refresh while waiting for a frame (FreeSync's lowest rate), the
+  frame queue's measure of the GPU, and the GPU times in the overlay and in `PND_STATS`, which names the
+  clock at the start. With today's cores nothing changes.
+
 ## 0.5.74 (2026-12-06)
 
 Core 1.6.2 for I/O boards with their own audio chip, an opt-in scissor test on the fast path, and an

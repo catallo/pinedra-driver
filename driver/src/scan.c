@@ -21,7 +21,9 @@
  * kHz (whole pixels in a narrow band of line rates: some 13 line counts fit), the rates of real
  * systems far nearer (59.94: 0.0013 at most, tools/scantest.c prints them); at their ends
  * (480p reaches about 52.8 to 62.6) the nearest one there is. Of the pairs within 0.002 of the
- * nearest, the one that changes the line least. */
+ * nearest, the one that changes the line least. A core before 1.6.3 (identity level 21) gets whole
+ * pixels at 15 kHz (half 0): its framework shows a line half a pixel longer as lines a pixel apart
+ * in turn; the rates then come within 0.03 there. */
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -57,7 +59,7 @@ double pnd_scan_default(int m)
     return rate(m, M[m].pp * M[m].px, M[m].lines);
 }
 
-int pnd_scan_table(double hz, uint16_t e[PND_SCAN_MODES], double got[PND_SCAN_MODES])
+int pnd_scan_table(double hz, int half, uint16_t e[PND_SCAN_MODES], double got[PND_SCAN_MODES])
 {
     int set = 0;
     for (int m = 0; m < PND_SCAN_MODES; m++) {
@@ -74,6 +76,13 @@ int pnd_scan_table(double hz, uint16_t e[PND_SCAN_MODES], double got[PND_SCAN_MO
             lmin = l0 - 256;
         if (lmax > l0 + 255)
             lmax = l0 + 255;
+        /* whole pixels at 15 kHz for a core before 1.6.3: its framework takes a pixel every other
+         * period of a clock that runs free, so a line half a pixel longer came out a period longer
+         * and shorter in turn, and on a CRT every other line stood half a pixel aside (vertical
+         * edges wobbled at 480i, stood jagged at 240p) */
+        int step = !half && M[m].pp == 2 ? 2 : 1;
+        if (step == 2)
+            lmin += lmin & 1, lmax -= lmax & 1;     /* the modes' own lines are even */
         int nmin = M[m].lines - (M[m].bp_lines < 64 ? M[m].bp_lines : 64), nmax = M[m].lines + 63;
         /* two passes over the pairs: the nearest rate there is, then of the pairs within SCAN_TOL of
          * it the one with the line nearest the mode's own, then the fewest lines changed (a line's
@@ -84,8 +93,8 @@ int pnd_scan_table(double hz, uint16_t e[PND_SCAN_MODES], double got[PND_SCAN_MO
             for (int n = nmin; n <= nmax; n++) {
                 /* the line nearest the rate for this many lines, and the ones beside it */
                 double ideal = M[m].il ? 50e6 / (hz * (2 * n - 1)) : 25e6 / (hz * n);
-                int c = (int)lround(ideal);
-                for (int k = c - 1; k <= c + 1; k++) {
+                int c = step * (int)lround(ideal / step);
+                for (int k = c - step; k <= c + step; k += step) {
                     int lp = k < lmin ? lmin : k > lmax ? lmax : k;     /* at the bounds: the nearest within */
                     double err = fabs(rate(m, lp, n) - hz);
                     if (pass == 0) {

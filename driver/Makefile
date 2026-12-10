@@ -11,7 +11,7 @@ HDR := src/dev.h src/gl_int.h src/gl_rename.h src/thread.h src/prof.h include/pi
 CFLAGS_COMMON := -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fno-fast-math \
                  -DPND_VERSION='"$(shell cat $(dir $(lastword $(MAKEFILE_LIST)))VERSION)"'
 
-host: build/host/pndreplay build/host/texseq build/host/texnpot build/host/fbotest build/host/sametest build/host/zltest build/host/vptest build/host/t16test build/host/gaptest build/host/listtest build/host/vbtest build/host/naobench build/host/ordbench build/host/mattest build/host/enabletest build/host/pvtest build/host/rdtest build/host/scantest
+host: build/host/pndreplay build/host/texseq build/host/texnpot build/host/fbotest build/host/sametest build/host/zltest build/host/vptest build/host/t16test build/host/gaptest build/host/listtest build/host/vbtest build/host/naobench build/host/ordbench build/host/mattest build/host/enabletest build/host/pvtest build/host/rdtest build/host/scantest build/host/portest
 
 build/host/pndreplay: replay/pndreplay.c replay/funcs.h $(SRC) $(HDR)
 	@mkdir -p $(@D)
@@ -48,6 +48,10 @@ build/host/zltest: tools/zltest.c $(SRC) $(HDR)
 build/host/vptest: tools/vptest.c $(SRC) $(HDR)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS_COMMON) -pthread -o $@ tools/vptest.c $(SRC) -lm -ldl
+
+build/host/portest: tools/portest.c $(SRC) $(HDR)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) -pthread -o $@ tools/portest.c $(SRC) -lm -ldl
 
 build/host/t16test: tools/t16test.c $(SRC) $(HDR)
 	@mkdir -p $(@D)

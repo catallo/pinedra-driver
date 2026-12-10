@@ -65,6 +65,7 @@ struct pnd_dev {
     uint32_t version;           /* the core's (control block 0x14) */
     uint32_t release[3];        /* the core's own version, MAJOR, MINOR, PATCH (0x58, level 15 on) */
     int release_ok;
+    unsigned clk_mhz;           /* the core's clock (0x58 [63:48], 0 there: 100 MHz; dev_core_mhz) */
     uint32_t owner;             /* this program's claim at PND_OWNER */
     volatile int lost;          /* the core is gone or another program's: nothing reaches it any more (core_lost) */
     uint32_t lost_fence;        /* ... and the fence reads as the latest one waited for */
@@ -460,6 +461,13 @@ int dev_core_release(const pnd_dev *d, unsigned v[3])
     return 1;
 }
 
+/* the core's clock in MHz: 125 in the 125 MHz core (0x58 [63:48], written with the version from level 15),
+ * else 100. Its clock counts (the status word's cycles, CTRL + 0x50's limit) are of this clock */
+unsigned dev_core_mhz(const pnd_dev *d)
+{
+    return d->clk_mhz ? d->clk_mhz : 100;
+}
+
 /* Start a ring session (doc/CORE.md §6): bases, then epoch and tail in one store. */
 static void bin_choose(uint32_t level);
 static void bin_window(long mb);
@@ -524,11 +532,15 @@ static int start_session(pnd_dev *d)
     if (d->release_ok) {
         uint32_t lo = c[0x58 / 4], hi = c[0x5C / 4];
         d->release[0] = hi & 0xFFFF, d->release[1] = lo >> 16, d->release[2] = lo & 0xFFFF;
+        /* the 125 MHz core says its clock in the top half (doc/CORE.md §6); every other core leaves 0 */
+        unsigned mhz = hi >> 16;
+        d->clk_mhz = mhz >= 50 && mhz <= 400 ? mhz : 100;
     }
     if (getenv("PND_STATS")) {
-        char rv[40] = "";
+        char rv[56] = "";
         if (d->release_ok)
-            snprintf(rv, sizeof rv, ", core %u.%u.%u", d->release[0], d->release[1], d->release[2]);
+            snprintf(rv, sizeof rv, ", core %u.%u.%u at %u MHz", d->release[0], d->release[1], d->release[2],
+                     dev_core_mhz(d));
         fprintf(stderr, "pinedra: bin heap %u MB at 0x%08x (identity level %u%s)\n", pnd_bin_size() >> 20,
                 pnd_bin_base(), d->version, rv);
     }
@@ -1234,7 +1246,8 @@ void dev_frame_wait(pnd_dev *d, uint32_t max_us)
 {
     if (d->emulate || d->version < 11)
         return;
-    uint32_t clocks = max_us > 160000 ? 16000000 : max_us * 100;      /* 10 ns each, 24 bits */
+    uint64_t n = (uint64_t)max_us * dev_core_mhz(d);
+    uint32_t clocks = n > 16000000 ? 16000000 : (uint32_t)n;      /* the core's clocks, 24 bits */
     /* the low word first: the core takes the word while its tag is there */
     reg32(d, PND_CTRL)[0x50 / 4] = clocks;
     barrier();

@@ -987,12 +987,26 @@ static void splash_restore(int w, int h)
  * button or a controller button skips the rest: a fade of SKIP_S. The input ring is only read, so
  * the game gets the press as well. */
 #define SKIP_S 0.35f
+
+/* The screen's own steps wait for the animation's end (0.5.75): the TV's game mode, a fixed frame rate's
+ * mode and FreeSync (glue.c's own_tick, hz_tick, vrr_tick), asked for a second and a half after the start,
+ * came right after the mark's lock, and a TV goes black for a moment when it switches (an LG C1 for about a
+ * second at the game mode, longer at a new mode). After the fade to black they go, at the game's first
+ * frames (from the fade's start on, as tried first, the TV went black before the fade was over) */
+static int splash_on;
+
+int splash_holds_screen(void)
+{
+    return splash_on;
+}
+
 void splash_play(int w, int h)
 {
     double t0 = dev_now_us(), t_pace = t0;
     splash_init(w, h);
     if (!vb)
         return;
+    splash_on = 1;
     hud_hold = 1;                       /* nothing of the overlay over the animation (hud.c) */
     uint32_t inpos = UINT32_MAX;
     dev_input_pressed(g->dev, &inpos);
@@ -1020,6 +1034,7 @@ void splash_play(int w, int h)
         if (last)
             break;
     }
+    splash_on = 0;
     splash_restore(w, h);
     hud_hold = 0;
     free(vb);

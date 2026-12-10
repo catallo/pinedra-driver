@@ -61,6 +61,7 @@ int dev_emulated(const pnd_dev *d);
 uint32_t dev_core_version(const pnd_dev *d);
 int dev_osd_area(pnd_dev *d);
 int dev_core_release(const pnd_dev *d, unsigned v[3]);
+unsigned dev_core_mhz(const pnd_dev *d);
 
 /* CPU pointer to a GPU address (uncached on the device) */
 volatile void *dev_ptr(pnd_dev *d, uint32_t addr);
