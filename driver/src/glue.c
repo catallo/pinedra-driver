@@ -185,7 +185,7 @@ static void vrr_tick(void)
 {
     double t = dev_now_us();
     uint32_t r;
-    if (vrr == 1 && t - vrr_t >= 1e6 && dev_display(dev, &r)) {
+    if (vrr == 1 && t - vrr_t >= 1e6 && !splash_holds_screen() && dev_display(dev, &r)) {
         /* from a refresh's beginning to another's, as the count began (a swap comes anywhere
          * between two: counted without that, 100 refreshes are 99 to 101) */
         r = dev_screen_wait(dev, r, 1);
@@ -283,7 +283,7 @@ static double scan_put(double hz)
 {
     uint16_t e[PND_SCAN_MODES] = { 0 };
     double got[PND_SCAN_MODES];
-    int mask = hz > 0 ? pnd_scan_table(hz, e, got) : 0;
+    int mask = hz > 0 ? pnd_scan_table(hz, dev_core_version(dev) >= 21, e, got) : 0;
     scan_now = 0;
     if (!dev_scan(dev, e) || !mask)
         return 0;
@@ -314,14 +314,15 @@ double pnd_gl_set_refresh(double hz)
 }
 
 /* ... with the screen as it is (no PND_HZ, no PND_VRR, which tell the TV themselves): once, a second
- * and a half after the start, when main has done with the core's first video */
+ * and a half after the start, when main has done with the core's first video, and not before the start
+ * animation's fade (splash_holds_screen: the TV goes black for a moment when it switches) */
 static int own_step;                    /* 1: still to be asked */
 static double own_t;                    /* the start */
 static void (*own_then)(void);          /* the swap's other work */
 
 static void own_tick(void)
 {
-    if (own_step && dev_now_us() - own_t >= 1.5e6) {
+    if (own_step && dev_now_us() - own_t >= 1.5e6 && !splash_holds_screen()) {
         own_step = 0;
         game_mode();
     }
@@ -401,7 +402,7 @@ static void hz_tick(void)
 {
     double t = dev_now_us();
     uint32_t r;
-    if (hz_step == 1 && t - hz_t >= 1.5e6) {
+    if (hz_step == 1 && t - hz_t >= 1.5e6 && !splash_holds_screen()) {
         /* 50 and 60 are standard modes and get no FreeSync packet: with it and the game-mode one
          * an LG C1 went black for a moment now and then at 50 (and at no other rate), with the
          * signal steady, and not once both were gone. The game mode alone is asked for (PND_TV_GAME=0:
@@ -482,7 +483,7 @@ static void stats_tick(void)
         fprintf(framelog, "%u,%.3f,%.3f,%.3f,%.3f,%u,", n, (t - fl_t) / 1e3, (w - fl_wait) / 1e3, (c - fl_cpu) / 1e3,
                 (thread_cpu_us - fl_driver) / 1e3, frames);
         if (one)
-            fprintf(framelog, "%.3f", cycles / 1e5);
+            fprintf(framelog, "%.3f", cycles / (1e3 * dev_core_mhz(dev)));
         fprintf(framelog, ",%.6f\n", t / 1e6);
         fl_t = t, fl_wait = w, fl_cpu = c, fl_driver = thread_cpu_us;
     }
@@ -529,7 +530,8 @@ static void stats_tick(void)
             "snapshots a frame%s\n",
             n - stats_every, n - 1, (t - t_mark) / stats_every / 1e3, (w - wait_mark) / stats_every / 1e3,
             (c - cpu_mark) / stats_every / 1e3, (cp - copy_mark) / stats_every / 1e3, dt,
-            core_frames_summed ? core_cycles_sum / 1e5 / core_frames_summed : 0.0, core_frames_summed, snaps_max,
+            core_frames_summed ? core_cycles_sum / (1e3 * dev_core_mhz(dev)) / core_frames_summed : 0.0,
+            core_frames_summed, snaps_max,
             vs);
     t_mark = t, wait_mark = w, cpu_mark = c, copy_mark = cp, screen_mark = sc, driver_mark = thread_cpu_us;
     core_cycles_sum = 0, core_frames_summed = 0, snaps_max = 0;

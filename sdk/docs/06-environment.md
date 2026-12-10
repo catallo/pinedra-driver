@@ -17,6 +17,7 @@ otherwise leave them unset.
 | `PND_HDR=1` / `2` / `3` | HDR on HDMI (HLG) for the program's run, when the TV takes it (`pnd_gl_hdr`): 1 the colours converted into BT.2020, 2 unconverted, stronger, 3 with BT.709 colours |
 | `PND_VRR=1` | Frames shown as soon as they're finished (variable refresh, FreeSync TVs) |
 | `PND_240P=1` | 15 kHz CRTs: a 640 x 480 window is drawn as 640 x 240 progressive (no flicker, half the lines) |
+| `PND_PORTRAIT=0` | A window taller than it is wide keeps a framebuffer of its own size. Without it (driver 0.5.76 on), such a window up to 480 lines is drawn unscaled in the middle of a 4:3 frame of its height, black at the sides, so that analog screens show it in shape. The program sees its own window either way |
 | `PND_SAFE=N` | A CRT's visible area, 50 to 99 percent: a 640 x 480 window is drawn reduced in the middle. Without it, the one the player chose on the OSD's Video page (core 1.5.0 and newer) |
 | `PND_MSAA=0` | No multisampling (two samples a pixel by default). Lines then follow GL's single-sampled rule: exact pixels, the same both ways (XOR drawing undoes itself) |
 | `PND_COPY_CORE=0` | Copies from a framebuffer (`glCopyPixels`, `glCopyTexImage2D`, `glCopyTexSubImage2D`) by the CPU, as before driver 0.5.40, instead of the GPU: for comparisons |

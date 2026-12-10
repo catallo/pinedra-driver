@@ -240,7 +240,27 @@ static void set4(double *d, double a, double b, double c, double e)
  * pixels. The program knows nothing of it: its viewport and scissor are mapped with half the
  * scale in y by the same code, its queries and pixel reads answer in its own lines. What is
  * lost is every second line of detail: a texture drawn one to one keeps every second row
- * (nearest) or the mean of two (linear). */
+ * (nearest) or the mean of two (linear).
+ *
+ * A window on end (0.5.76): taller than it is wide and at most 480 lines, such as a vertical arcade
+ * game turned for a screen that stands as a television does (hust's Ikaruga with Rotate: 360 x 480).
+ * It gets a 4:3 framebuffer of its own height, itself unscaled in the middle and black at the
+ * sides. An analog screen has no scaler and spreads every line over its whole width: a 360 x 480
+ * framebuffer came out 16/9 too wide there, where HDMI's scaler kept its shape; the 4:3 one has its
+ * shape on both, and at 480 lines it takes the analog output's 640 x 480 (with PND_240P 640 x 240,
+ * by the rule above, which a 15 kHz screen shows). PND_PORTRAIT=0: the window is the framebuffer,
+ * as before. A taller window (480 x 640) stays as it is: no analog mode has its lines. */
+
+/* whether a window on end gets a 4:3 framebuffer (PND_PORTRAIT, on unless 0) */
+static int portrait_frame(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PND_PORTRAIT");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
 
 /* the framebuffer for a program window of w x h (fw, fh) and the window's rectangle in it (x, y
  * from the top, w, h; r[2] 0: the window is the framebuffer) */
@@ -253,6 +273,8 @@ static void area_layout(int w, int h, int *fw, int *fh, int r[4])
         *fw = PND_AREA_W, *fh = PND_AREA_H, r[2] = w, r[3] = h;
     else if (pnd_area_on(p) && w == PND_AREA_W && h == PND_AREA_H)
         r[2] = pnd_area_len(w, p), r[3] = pnd_area_len(h, p);
+    else if (h > w && h <= PND_AREA_H && portrait_frame())
+        *fw = (h * 4 / 3 + 1) & ~1, *fh = h, r[2] = w, r[3] = h;
     if (g->cfg.half_lines && *fw == PND_AREA_W && *fh == PND_AREA_H) {
         if (!r[2])
             r[2] = w, r[3] = h;         /* the whole window, as a rectangle to be mapped */

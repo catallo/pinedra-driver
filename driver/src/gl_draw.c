@@ -701,7 +701,7 @@ static void queue_depth(void)
         g->q_period_us += (now - g->q_swap_us - g->q_period_us) / 32;
     g->q_swap_us = now;
     if (frames == g->q_core_frames + 1)
-        g->q_core_us += (cycles / 100.0 - g->q_core_us) / 32;      /* clocks of 10 ns */
+        g->q_core_us += ((double)cycles / dev_core_mhz(g->dev) - g->q_core_us) / 32;   /* the core's clocks */
     g->q_core_frames = frames;
     g->q_wait_us += (dev_screen_us - g->q_screen_seen - g->q_wait_us) / 32;  /* the swap before's wait */
     g->q_screen_seen = dev_screen_us;

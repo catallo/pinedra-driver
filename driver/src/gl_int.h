@@ -656,6 +656,7 @@ void fb_resize(int width, int height);
  * the core load), and its frames, after which the GL state is a new context's */
 int splash_wanted(void);
 void splash_play(int width, int height);
+int splash_holds_screen(void);
 int fb_take_size(void);
 void sync_texenv(int unit);
 void light_vertex(const double eye[3], const double n[3], const double color[4], int back, double out[4]);
