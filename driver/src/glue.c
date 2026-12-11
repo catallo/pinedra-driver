@@ -109,7 +109,9 @@
  * time the game waited for the core (fences, a full ring or copy queue), the copy thread's CPU
  * time, the core's clocks for its last frame. PND_STATS=N (more than 1) prints the same for
  * every N frames while the game runs (games that never close cleanly, e.g. Xash3D), with the
- * core's average time a frame instead of its last frame's. PND_FRAMELOG=FILE appends a line a
+ * core's average time a frame instead of its last frame's; that line and the others said at a swap
+ * are written by a thread of their own, so a log on the SD card holds no frame (say.c, 0.5.79;
+ * PND_LOG_THREAD=0: at once, as before). PND_FRAMELOG=FILE appends a line a
  * frame to FILE (CSV, a header at each context): the frame's wall time, its wait for the core, the
  * process's and the driver thread's CPU time, the core's frame count and, when the core finished
  * exactly one frame since the swap before, that frame's time, and the swap's time (CLOCK_MONOTONIC,
@@ -127,6 +129,7 @@
 #include "gl_int.h"
 #include "cpu.h"
 #include "tv.h"
+#include "say.h"
 
 static void hdr_start(void);           /* HDR at the start (below, with the game mode) */
 #include "swap_rule.h"
@@ -209,14 +212,14 @@ static void vrr_tick(void)
             hdr_start();
         }
         if (why) {
-            fprintf(stderr, "pinedra: PND_VRR: frames stay at the mode's %.1f a second: %s (TV %d to %d)\n", hz, why, lo, hi);
+            pnd_say("pinedra: PND_VRR: frames stay at the mode's %.1f a second: %s (TV %d to %d)\n", hz, why, lo, hi);
             vrr = 0;
         } else
             vrr = 2, vrr_t = t, vrr_low = low, vrr_top = top;
     } else if (vrr == 2 && t - vrr_t >= 2e6) {
         dev_frame_wait(dev, (uint32_t)(1000000 / vrr_low));
         vrr = 3;
-        fprintf(stderr, "pinedra: frames are shown when they are finished, %d to %d a second (the TV's FreeSync)\n", vrr_low, vrr_top);
+        pnd_say("pinedra: frames are shown when they are finished, %d to %d a second (the TV's FreeSync)\n", vrr_low, vrr_top);
     }
     if (vrr_then)
         vrr_then();
@@ -230,7 +233,7 @@ static void vrr_tick(void)
 static void game_mode(void)
 {
     if (tv_game_wanted() && tv_game()) {
-        fprintf(stderr, "pinedra: the TV is asked for its game mode\n");
+        pnd_say("pinedra: the TV is asked for its game mode\n");
         hud_notice("TV game mode");
     }
     hdr_start();
@@ -247,7 +250,7 @@ static int hdr_want(int mode)
         return 0;
     if (mode) {
         static const char *name[4] = { "", "HLG", "HLG vivid", "HLG (BT.709)" };
-        fprintf(stderr, "pinedra: HDR on HDMI: %s\n", name[mode]);
+        pnd_say("pinedra: HDR on HDMI: %s\n", name[mode]);
         hud_notice("HDR: %s", name[mode]);
     }
     return mode;
@@ -261,7 +264,7 @@ static void hdr_start(void)
         return;
     done = 1;
     if (!hdr_want(atoi(e)))
-        fprintf(stderr, "pinedra: PND_HDR: the TV takes no HLG (its EDID), or the HDMI transmitter could not be written\n");
+        pnd_say("pinedra: PND_HDR: the TV takes no HLG (its EDID), or the HDMI transmitter could not be written\n");
 }
 
 int pnd_gl_hdr(int mode)
@@ -428,18 +431,18 @@ static void hz_tick(void)
         if (hz_mode == 60)
             ;                           /* the screen's own, as far as anyone can tell: 30 or 60 by the swap alone */
         else if (!plain && !tv && !near)
-            fprintf(stderr, "pinedra: PND_HZ: the screen stays as it is: %.4g a second needs a TV with FreeSync "
+            pnd_say("pinedra: PND_HZ: the screen stays as it is: %.4g a second needs a TV with FreeSync "
                     "(this one names %d to %d), or a rate within 2 of 60\n", hz_mode, lo, hi);
         else if (!tv_1080p())
-            fprintf(stderr, "pinedra: PND_HZ: the screen stays in the player's mode: %.4g a second takes a 1080p "
+            pnd_say("pinedra: PND_HZ: the screen stays in the player's mode: %.4g a second takes a 1080p "
                     "mode, which this screen's EDID does not list (or there is none to read)\n", hz_mode);
         else if (tv && !tv_follow(lo, hi > 100 ? 100 : hi, 1))
-            fprintf(stderr, "pinedra: PND_HZ: the screen stays as it is: the HDMI transmitter could not be written\n");
+            pnd_say("pinedra: PND_HZ: the screen stays as it is: the HDMI transmitter could not be written\n");
         else if (!hz_send())
-            fprintf(stderr, "pinedra: PND_HZ: the screen stays as it is: MiSTer's main program takes no command\n");
+            pnd_say("pinedra: PND_HZ: the screen stays as it is: MiSTer's main program takes no command\n");
         else if (dev_display(dev, &hz_r)) {
             hz_step = 2, hz_t = t, hz_settle = 1;
-            fprintf(stderr, "pinedra: the screen at %.4g a second for %d frames a second%s%s\n", hz_mode, hz_want,
+            pnd_say("pinedra: the screen at %.4g a second for %d frames a second%s%s\n", hz_mode, hz_want,
                     pnd_swap_rule(vsync_req, getenv("PND_VSYNC"), hz_want) ? "" : ", no waiting for it (PND_VSYNC=0)",
                     near ? " (near a standard rate: without FreeSync)" : "");
             if (hz_mode > hz_want + 1.0)  /* (twice the rate, under 45) */
@@ -455,7 +458,7 @@ static void hz_tick(void)
         else if ((dev_display_flags(dev) & 1) && (hz < hz_mode * 0.97 || hz > hz_mode * 1.03) && hz_send()) {
             hz_settle = 1;
             if (!hz_said++)
-                fprintf(stderr, "pinedra: the screen was at %.1f a second: its mode sent again\n", hz);
+                pnd_say("pinedra: the screen was at %.1f a second: its mode sent again\n", hz);
         }
         hz_t = t, hz_r = r;
     }
@@ -525,7 +528,7 @@ static void stats_tick(void)
         snprintf(vs + strlen(vs), sizeof vs - strlen(vs), "; ordered %.0f triangles and %.0f parts a frame",
                  (double)(qs->ord_triangles - ordt_mark) / stats_every, (double)(qs->ord_parts - ordp_mark) / stats_every);
     ordt_mark = qs->ord_triangles, ordp_mark = qs->ord_parts;
-    fprintf(stderr, "pinedra: frames %u-%u, %.2f ms each: waiting for the core %.2f ms, CPU %.2f ms "
+    pnd_say("pinedra: frames %u-%u, %.2f ms each: waiting for the core %.2f ms, CPU %.2f ms "
             "(the copy thread's %.2f%s of it); the core %.2f ms a frame (%u frames counted); at most %u state "
             "snapshots a frame%s\n",
             n - stats_every, n - 1, (t - t_mark) / stats_every / 1e3, (w - wait_mark) / stats_every / 1e3,
@@ -819,6 +822,7 @@ void pnd_gl_close(void)
         scan_now = 0;
     }
     tv_restore();                       /* the TV's packets as they were (the mode is main's: the next core load) */
+    pnd_say_flush();                    /* the lines said at the swaps before the close's own */
     const char *st = getenv("PND_STATS");
     uint32_t n = pnd_gl_get_stats()->frame;
     if (st && st[0] == '1' && n) {

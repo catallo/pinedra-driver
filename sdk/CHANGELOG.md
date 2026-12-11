@@ -25,6 +25,23 @@ documentation or examples too, so a number always names one SDK. The core has it
 listed in each release's `VERSIONS` (a new core comes with a new driver version). The driver is
 still at 0.5: version 1.0.0 is the one that freezes `pinedra.h`.
 
+## 0.5.79 (2026-12-11)
+
+The driver's lines during play no longer wait for the log. The core is 1.6.3, as in 0.5.78.
+
+- A log on the SD card no longer costs frames: MiSTer mounts the SD card `sync`, so every write waits
+  for the card: about 13 ms for one line (4 to 29 ms when measured), against 0.1 ms into `/tmp`. The
+  driver wrote its lines where it made them. A port whose stderr is a file on the card and that asks for
+  the statistics during play (`PND_STATS=N`) had a late frame at every line, when its frames were full.
+  Now a thread of the driver's own writes the lines said during play: the statistics line, and what the
+  driver says about the screen in the first frames (the TV's game mode, a fixed rate, FreeSync, HDR). The
+  same text goes to the same stderr, a few milliseconds later. The lines at the start and at the end are
+  written where they are said, as before. `PND_LOG_THREAD=0` writes every line at once again
+  (`docs/06-environment.md`). Thanks to gibletto, who found the repeated frame in his Marvel vs. Capcom 2
+  port.
+- `docs/07-debugging.md`, Logs: how to keep a log of your own on the card without holding the game's
+  thread.
+
 ## 0.5.78 (2026-12-10)
 
 Core 1.6.3 with a steady picture at 15 kHz, portrait windows in shape on analog screens, the start
