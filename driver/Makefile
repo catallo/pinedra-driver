@@ -11,7 +11,7 @@ HDR := src/dev.h src/gl_int.h src/gl_rename.h src/thread.h src/prof.h include/pi
 CFLAGS_COMMON := -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fno-fast-math \
                  -DPND_VERSION='"$(shell cat $(dir $(lastword $(MAKEFILE_LIST)))VERSION)"'
 
-host: build/host/pndreplay build/host/texseq build/host/texnpot build/host/fbotest build/host/sametest build/host/zltest build/host/vptest build/host/t16test build/host/gaptest build/host/listtest build/host/vbtest build/host/naobench build/host/ordbench build/host/mattest build/host/enabletest build/host/pvtest build/host/rdtest build/host/scantest build/host/portest
+host: build/host/pndreplay build/host/texseq build/host/texnpot build/host/fbotest build/host/sametest build/host/zltest build/host/vptest build/host/t16test build/host/gaptest build/host/listtest build/host/vbtest build/host/naobench build/host/ordbench build/host/mattest build/host/enabletest build/host/pvtest build/host/rdtest build/host/scantest build/host/portest build/host/saytest
 
 build/host/pndreplay: replay/pndreplay.c replay/funcs.h $(SRC) $(HDR)
 	@mkdir -p $(@D)
@@ -84,6 +84,12 @@ build/host/naobench: tools/naobench.c $(SRC) $(HDR)
 build/host/scantest: tools/scantest.c src/scan.c src/scan.h
 	@mkdir -p $(@D)
 	$(CC) -std=gnu11 -O2 -Wall -Wextra -o $@ tools/scantest.c src/scan.c -lm
+
+# src/say.c alone, and as a shared library that the check loads and unloads
+build/host/saytest: tools/saytest.c src/say.c src/say.h
+	@mkdir -p $(@D)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -pthread -o $@ tools/saytest.c src/say.c -ldl
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -pthread -shared -fPIC -o build/host/libsaytest.so src/say.c
 
 build/host/ordbench: tools/ordbench.c $(SRC) $(HDR)
 	@mkdir -p $(@D)

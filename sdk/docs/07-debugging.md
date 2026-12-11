@@ -8,6 +8,13 @@
   core), and your program's stdout and stderr with the driver's messages (`pinedra: ...`).
   It's in RAM: gone at the next boot. Have your program write a log of its own on the card if
   players should send you one.
+- **A log on the card is slow to write.** MiSTer mounts the SD card `sync`: every write waits for
+  the card, 13 ms for one line when measured (4 to 29 ms), against 0.1 ms into `/tmp`. A line
+  written in the game's thread while it plays can cost a frame. Keep a log that is written during
+  play in `/tmp` and copy it to the card at the end, or write it from a thread of its own. The
+  driver does the second for its own lines during play (0.5.79, the `PND_STATS=N` line among them),
+  so those never hold a frame wherever your stderr goes. `PND_LOG_THREAD=0` writes them at once
+  again.
 
 ## Crashes
 
