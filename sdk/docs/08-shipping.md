@@ -69,7 +69,7 @@ The player runs `myport_setup` once from MiSTer's Scripts menu. It:
    ```xml
    <mistergamedescription>
      <rbf>myport/core/My Port</rbf>
-     <setname same_dir="1">My Port</setname>
+     <setname>My Port</setname>
    </mistergamedescription>
    ```
 
@@ -80,6 +80,11 @@ program (the SDK's daemon by the lines of `launcher.txt`). Several games in one 
 The `setname` is your core's name for MiSTer: its OSD settings, controller maps and `MiSTer.ini`
 sections go by it (`[My Port]`). Choose one that won't collide with another project's core,
 19 characters at most. Pinedra's own games use `p_` names, don't use that prefix.
+
+MiSTer also sends the name over HDMI, in the packet that tells the TV or a scaler what plays
+(a RetroTINK 4K picks its profile by it, and sees the first 16 characters, 14 with Direct Video),
+and puts the OSD's screenshots in `screenshots/My Port`. Leave out `same_dir="1"` in
+`<setname>`: with it MiSTer sends the core file's name instead and uses the core file's folder.
 
 `setup.sh --off` (over ssh) removes the boot line and the shortcuts. A player who just deletes
 your folder leaves a boot line that does nothing (it checks for the daemon first).
