@@ -57,12 +57,13 @@ How they fit together:
   ```xml
   <mistergamedescription>
     <rbf>sdk-cube/core/SDK Cube</rbf>
-    <setname same_dir="1">SDK Cube</setname>
+    <setname>SDK Cube</setname>
   </mistergamedescription>
   ```
 
   MiSTer then uses that name everywhere a core's name counts: the OSD's settings, the controller
-  maps, `MiSTer.ini` sections (`[SDK Cube]`), `/tmp/CORENAME`.
+  maps, `MiSTer.ini` sections (`[SDK Cube]`), `/tmp/CORENAME`, the name it sends over HDMI and the
+  screenshots' folder.
 - **The launcher** starts your program. MiSTer's main program loads cores but starts no programs
   on the ARM. `launcher.sh`, the SDK's daemon, waits for core loads, and when the name is one of
   `launcher.txt`'s lines (`NAME|PROGRAM`) it starts that program. When the program ends with

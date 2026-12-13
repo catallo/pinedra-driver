@@ -60,7 +60,7 @@ if [ -n "$DAEMON" ] && ! has_line; then
 fi
 mkdir -p "$MENU_DIR"
 for s in "${SHORTCUTS[@]}"; do
-    printf '<mistergamedescription>\n  <rbf>%s</rbf>\n  <setname same_dir="1">%s</setname>\n</mistergamedescription>\n' \
+    printf '<mistergamedescription>\n  <rbf>%s</rbf>\n  <setname>%s</setname>\n</mistergamedescription>\n' \
         "$CORE" "${s#*|}" > "$MENU_DIR/${s%%|*}.mgl"
 done
 [ -n "$DAEMON" ] && $DAEMON
