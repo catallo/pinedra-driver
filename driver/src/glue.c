@@ -145,6 +145,7 @@ static unsigned core_frames_summed;
 static uint32_t snaps_max;          /* the most state snapshots in a frame since the last line */
 static uint32_t short_mark;         /* frames with the queues short up to the last line */
 static uint64_t ordt_mark, ordp_mark;   /* ordered triangles and their parts up to the last line */
+static uint32_t fogt_mark;          /* fog tables made up to the last line */
 static double screen_mark;
 static int vsync_req;               /* the program's swap interval, also before its context */
 static int preserve_req;            /* the program's pnd_gl_preserve, also before its context */
@@ -528,6 +529,10 @@ static void stats_tick(void)
         snprintf(vs + strlen(vs), sizeof vs - strlen(vs), "; ordered %.0f triangles and %.0f parts a frame",
                  (double)(qs->ord_triangles - ordt_mark) / stats_every, (double)(qs->ord_parts - ordp_mark) / stats_every);
     ordt_mark = qs->ord_triangles, ordp_mark = qs->ord_parts;
+    uint32_t ft = __atomic_load_n(&fog_tables_made, __ATOMIC_RELAXED);
+    if (ft != fogt_mark)                /* (0.5.80: Duke Nukem 3D's fog made one for nearly every draw with four kept) */
+        snprintf(vs + strlen(vs), sizeof vs - strlen(vs), "; %u fog tables made", ft - fogt_mark);
+    fogt_mark = ft;
     pnd_say("pinedra: frames %u-%u, %.2f ms each: waiting for the core %.2f ms, CPU %.2f ms "
             "(the copy thread's %.2f%s of it); the core %.2f ms a frame (%u frames counted); at most %u state "
             "snapshots a frame%s\n",

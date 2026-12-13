@@ -661,6 +661,11 @@ int fb_take_size(void);
 void sync_texenv(int unit);
 void light_vertex(const double eye[3], const double n[3], const double color[4], int back, double out[4]);
 double fog_factor(const double eye[4]);
+/* the fast path's fog tables (gl_fast.c, 0.5.80): how many were made since the start (PND_STATS's line);
+ * fog_table_check, for the host check fogtabtest: HOW 0, 1 when the fog as set gives the same table by both
+ * searches; 1 or 2, one search alone */
+extern uint32_t fog_tables_made;
+int fog_table_check(int how);
 /* the driver's overlay (hud.c): at every swap; a notice of the driver's own; held back while the
  * start animation plays or the last, black frame goes out */
 extern int hud_hold;

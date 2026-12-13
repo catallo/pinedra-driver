@@ -25,6 +25,33 @@ documentation or examples too, so a number always names one SDK. The core has it
 listed in each release's `VERSIONS` (a new core comes with a new driver version). The driver is
 still at 0.5: version 1.0.0 is the one that freezes `pinedra.h`.
 
+## 0.5.81 (2026-12-13)
+
+The core for two clocks, and the start animation names the clock. The core is 1.6.3, as in 0.5.80.
+
+- The SDK has the core twice now: `core/Pinedra SDK.rbf` runs the GPU at 125 MHz, about 20 % faster in
+  frames the GPU is busy with, and `core/Pinedra SDK 100 MHz.rbf` at 100 MHz, the clock it was designed
+  for. Both draw the same pixels. Pinedra Collection runs at 125 MHz by default since its release
+  20261213c and has a setting for 100 MHz. Ship the 125 MHz core, and the 100 MHz one for boards that
+  show wrong pixels or freeze at 125 (`docs/02-the-gpu.md`, "The core's clock"). The driver reads the
+  clock from the core, so nothing in a program changes.
+- The start animation's corner has a line under the core's version, the GPU's clock as the core
+  reports it: `clock 125 MHz` on the 125 MHz core, `clock 100 MHz` on the 100 MHz one, so players
+  see which one runs.
+
+## 0.5.80 (2026-12-13)
+
+Fog that changes from draw to draw is fast again. The core is 1.6.3, as in 0.5.79.
+
+- A game that sets many different fog densities in a frame no longer slows the driver down. Since
+  0.5.67 the driver computes a fogged draw's fog from a table per fog setting, and it kept four. Duke
+  Nukem 3D sets a fog density for nearly every wall and changes them with its flickering lights, so the
+  driver made a new table for nearly every draw: as few as 18 frames a second in big views at 640 x 480.
+  Now 64 tables are kept, and making one takes about a quarter of the time. The same views run at 115 to
+  180 frames a second. The fog itself is the same: every table is the one 0.5.79 made.
+- `PND_STATS=N`: the statistics line says how many fog tables were made since the last line, when there
+  were any.
+
 ## 0.5.79 (2026-12-11)
 
 The driver's lines during play no longer wait for the log. The core is 1.6.3, as in 0.5.78.

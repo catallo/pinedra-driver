@@ -51,7 +51,7 @@ examples builds exactly this. On the card, below `/media/fat`:
 
 ```
 myport/                     your folder (any name, anywhere on the card)
-  core/My Port.rbf          a copy of the SDK's core/Pinedra SDK.rbf, under any file name
+  core/My Port.rbf          a copy of the SDK's core/Pinedra SDK.rbf (125 MHz), under any file name
   lib/                      a copy of the SDK's lib/ (the *.so.N files and segv_report.so)
   launcher.sh               the SDK's daemon, standalone/launcher.sh, unchanged (or your own)
   launcher.txt              My Port|run.sh
