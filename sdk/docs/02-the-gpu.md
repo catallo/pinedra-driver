@@ -9,8 +9,9 @@
 - **A tiler.** The driver sends triangles and states to the core, which sorts them into screen
   tiles and draws tile by tile. A frame's first clear is free (tiles start cleared), later clears
   aren't.
-- **100 MHz, about one pixel a clock**, two textures a clock, two samples a pixel (multisampling,
-  on by default). 24-bit depth, 8-bit stencil, 8 bits a colour channel.
+- **125 MHz, about one pixel a clock**, two textures a clock, two samples a pixel (multisampling,
+  on by default). 24-bit depth, 8-bit stencil, 8 bits a colour channel. The same core also comes
+  for 100 MHz, the clock it was designed for ("The core's clock", below).
 - **Memory:** the core has its own region of the MiSTer's DDR3: up to 4 framebuffers, the tiles'
   lists (128 MB by default) and textures (about 168 MB). Textures up to 2048 x 2048, any size
   (non-power-of-two sizes are padded or resampled by the driver).
@@ -18,6 +19,24 @@
   program sets the mode), and the analog output with 15 kHz modes for CRTs (480i, and 240p for
   640 x 480 windows with `PND_240P=1`). Fixed refresh rates from 25 to 100 Hz on a FreeSync TV
   (`PND_HZ`).
+
+## The core's clock
+
+The SDK has the core for two clocks: `core/Pinedra SDK.rbf` runs the GPU at 125 MHz, as Pinedra
+Collection does by default since its release 20261213c, and `core/Pinedra SDK 100 MHz.rbf` at
+100 MHz, the clock the GPU was designed for. Both draw the same pixels. At 125 MHz a frame the GPU
+is busy with takes about 20 % less time: Quake III Arena's timedemo at 1024 x 768 runs at 59 frames
+a second instead of 49, Doom's at 117 instead of 94. At 640 x 480 the processor sets the pace more
+often, and the gain is about 10 %.
+
+Ship the 125 MHz core. Every board is a little different, so give players whose MiSTer shows wrong
+pixels or freezes at 125 MHz the 100 MHz one as well, as Pinedra Collection does (Settings,
+General, GPU clock copies the chosen core into the file its shortcuts load).
+
+The core says its clock in its control block (`0x58`, bits 63:48: 125, or 0 for 100 MHz) and the
+driver reads it at the start: the frame queue's limits, the core's times in `PND_STATS` and in the
+overlay, and the start animation's clock line follow it by themselves. Nothing in a program needs to
+know it.
 
 ## The CPU is usually the limit
 

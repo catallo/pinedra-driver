@@ -348,39 +348,91 @@ static inline float from_bits(uint32_t u)
  * same on the PC and the ARM. The factors are fog_factor's for that binary32 |z|; the eye z
  * itself is binary32 here, binary64 on the other paths (fast_vertex), so a vertex at a step's
  * edge can come out one step apart. Fog that grows with the distance keeps fast_vertex. Tables
- * are kept for the last four fog settings (a table is a binary search per step, 0.06 ms on the
- * workstation; three in each of two streams of one game). That game fogs nearly every draw, which
- * kept them all off the direct path (before 0.5.67): 36 % of the driver thread's time in fast_vertex
- * and fetch, 20 % in assemble, 6 % in fog_at at one spot of its first level (2026-11-29) */
+ * are kept for the last FOG_TABS fog settings (a table is a binary search per step, 0.06 ms on the
+ * workstation, about 8,000 exp() on the ARM). A game that fogs nearly every draw kept them all off
+ * the direct path before 0.5.67: 36 % of the driver thread's time in fast_vertex and fetch, 20 % in
+ * assemble, 6 % in fog_at at one spot of the game that showed it (2026-11-29), which sets its fog by
+ * the map, three tables in each of two streams. Duke Nukem 3D's
+ * Polymost sets a fog density for nearly every wall, by its sector's shade and visibility: E1L1's
+ * first view over the city has more than four in a frame, and with four tables (0.5.67 to 0.5.79)
+ * one was made for nearly every draw, 21.4 ms of the driver thread's time a frame and 23.7 ms a
+ * frame at 640 x 480 (42 a second; 2.5 and 5.6 with 64, 2026-12-13, 0.5.80). A lookup stops at its
+ * table, so a game with few settings looks at as many as before */
+#define FOG_TABS 64
 static int fog32;                       /* this draw: the direct path with fog */
 static const int32_t *fog_thr;          /* its table */
 static struct {
     double key[4];                      /* mode, density, start, end */
     int32_t thr[256];
     uint32_t used;
-} fog_tabs[4];
+} fog_tabs[FOG_TABS];
 static uint32_t fog_clock;
 
-/* the table for the fog as set, NULL for fog that does not fall with the distance */
-static const int32_t *fog_table(void)
-{
-    double key[4] = { (double)g->fog_mode, g->fog_density, g->fog_start, g->fog_end };
-    int falls = g->fog_mode == GL_LINEAR ? g->fog_end - g->fog_start >= 0.0 : g->fog_density >= 0.0;
-    if (!falls)                         /* (NaNs too) */
-        return NULL;
-    int lru = 0;
-    for (int i = 0; i < 4; i++) {
-        if (fog_tabs[i].used && !memcmp(fog_tabs[i].key, key, sizeof key)) {
-            fog_tabs[i].used = ++fog_clock;
-            return fog_tabs[i].thr;
-        }
-        if (fog_tabs[i].used < fog_tabs[lru].used)
-            lru = i;
-    }
-    int32_t *thr = fog_tabs[lru].thr;
-    memcpy(fog_tabs[lru].key, key, sizeof key);
-    fog_tabs[lru].used = ++fog_clock;
+uint32_t fog_tables_made;              /* tables made since the start (PND_STATS's line, glue.c) */
+
 #define FOG_AT(u) ((int)fog_factor((const double[4]){ 0.0, 0.0, (double)from_bits(u), 1.0 }))
+
+/* where a table's step K begins by the fog's formula: the |z| whose factor is k - 0.5 steps of 255, the
+ * edge of the factor's rounding to K (to_u8); negative when there is no formula (a density of 0, a linear
+ * fog with start = end). Only where the search below starts: the table is fog_factor's */
+static double fog_edge(int k)
+{
+    double f = (k - 0.5) / 255.0;
+    if (g->fog_mode == GL_LINEAR) {
+        double d = g->fog_end - g->fog_start;
+        return d > 0.0 ? g->fog_end - f * d : -1.0;
+    }
+    if (!(g->fog_density > 0.0))
+        return -1.0;
+    if (g->fog_mode == GL_EXP)
+        return -log(f) / g->fog_density;
+    return sqrt(-log(f)) / g->fog_density;
+}
+
+/* the largest pattern u in [0, hi] whose factor is K or more (that of 0 is), from GUESS outwards: steps
+ * that double to a bracket, then halving it. Started at the formula's edge, a few fog_factor calls a
+ * step (0.5.80); the blind search below took about 32 */
+static uint32_t thr_find(int k, uint32_t hi, uint32_t guess)
+{
+    uint32_t lo, up;                    /* the factor of lo is K or more; the answer in [lo, up] */
+    if (guess > hi)
+        guess = hi;
+    if (FOG_AT(guess) >= k) {
+        lo = guess, up = hi;
+        for (uint32_t step = 1; lo < up; step *= 2) {
+            uint32_t t = up - lo > step ? lo + step : up;
+            if (FOG_AT(t) < k) {
+                up = t - 1;
+                break;
+            }
+            lo = t;
+        }
+    } else {
+        up = guess - 1;                 /* (guess > 0: the factor of 0 is K or more) */
+        lo = 0;
+        for (uint32_t step = 1;; step *= 2) {
+            uint32_t t = up > step ? up - step : 0;
+            if (FOG_AT(t) >= k) {
+                lo = t;
+                break;
+            }
+            up = t - 1;
+        }
+    }
+    while (lo < up) {
+        uint32_t mid = lo + (up - lo + 1) / 2;
+        if (FOG_AT(mid) >= k)
+            lo = mid;
+        else
+            up = mid - 1;
+    }
+    return lo;
+}
+
+/* the table of the fog as set into THR; BLIND: every step by the search over all of [0, the last step's
+ * threshold] as up to 0.5.79 (fogtabtest: both give the same table) */
+static void fog_fill(int32_t *thr, int blind)
+{
     int at_nan = FOG_AT(0x7FC00000u);
     thr[0] = INT32_MAX;
     uint32_t hi = 0x7F800000u;          /* the thresholds fall with k: each search below the last one */
@@ -393,22 +445,63 @@ static const int32_t *fog_table(void)
             thr[k] = -1;                /* no |z| has it */
             continue;
         }
-        uint32_t lo = 0;                /* the largest pattern in [lo, hi] with a factor of k or more */
-        if (FOG_AT(hi) >= k)
-            lo = hi;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo + 1) / 2;
-            if (FOG_AT(mid) >= k)
-                lo = mid;
-            else
-                hi = mid - 1;
+        uint32_t lo = 0;
+        if (blind) {                    /* the largest pattern in [lo, hi] with a factor of k or more */
+            if (FOG_AT(hi) >= k)
+                lo = hi;
+            while (lo < hi) {
+                uint32_t mid = lo + (hi - lo + 1) / 2;
+                if (FOG_AT(mid) >= k)
+                    lo = mid;
+                else
+                    hi = mid - 1;
+            }
+        } else {
+            double z = fog_edge(k);
+            uint32_t guess = z >= 0.0 && z < 3.4e38 ? bits((float)z) : hi;
+            lo = thr_find(k, hi, guess);
         }
         thr[k] = (int32_t)lo;
         hi = lo;
     }
-#undef FOG_AT
+}
+
+/* the table for the fog as set, NULL for fog that does not fall with the distance */
+static const int32_t *fog_table(void)
+{
+    double key[4] = { (double)g->fog_mode, g->fog_density, g->fog_start, g->fog_end };
+    int falls = g->fog_mode == GL_LINEAR ? g->fog_end - g->fog_start >= 0.0 : g->fog_density >= 0.0;
+    if (!falls)                         /* (NaNs too) */
+        return NULL;
+    int lru = 0;
+    for (int i = 0; i < FOG_TABS; i++) {
+        if (fog_tabs[i].used && !memcmp(fog_tabs[i].key, key, sizeof key)) {
+            fog_tabs[i].used = ++fog_clock;
+            return fog_tabs[i].thr;
+        }
+        if (fog_tabs[i].used < fog_tabs[lru].used)
+            lru = i;
+    }
+    int32_t *thr = fog_tabs[lru].thr;
+    memcpy(fog_tabs[lru].key, key, sizeof key);
+    fog_tabs[lru].used = ++fog_clock;
+    fog_fill(thr, 0);
+    __atomic_fetch_add(&fog_tables_made, 1, __ATOMIC_RELAXED);
     return thr;
 }
+
+/* for the host check fogtabtest: the fog as set, HOW 0 its table by the search from the formula and by the
+ * blind search, 1 when they are the same; 1 the formula's search alone, 2 the blind one alone (their times) */
+int fog_table_check(int how)
+{
+    static int32_t a[256], b[256];
+    if (how != 2)
+        fog_fill(a, 0);
+    if (how != 1)
+        fog_fill(b, 1);
+    return how || !memcmp(a, b, sizeof a);
+}
+#undef FOG_AT
 
 /* the factor (0 to 255) of an eye z */
 HOT float fog32_of(float ez)

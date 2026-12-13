@@ -426,7 +426,8 @@ static void perspective(float push, float lift)
  * number is the core's own (pnd_gl_core_version: the control block's 0x58 from identity level 15,
  * core 1.1.0); an older core reports none, and the package's list stands in for it
  * (pinedra/VERSIONS, as Pinedra Collection's System page has it). The driver's as it answers
- * GL_VERSION ("1.4 Pinedra X"). A line whose version is not known is left out. */
+ * GL_VERSION ("1.4 Pinedra X"). Between them the core's clock (0.5.81: "clock 125 MHz", 0x58 [63:48]), only
+ * with the core's own number. A line whose version is not known is left out. */
 #define T_VER0 3.20f        /* the mark has reached its place at T_MOVE1 */
 #define VER_STEP 0.12f      /* the second line after the first */
 #define VER_IN 0.50f        /* each line's slide and fade */
@@ -445,7 +446,7 @@ static GLuint font_tex;     /* glGenTextures' */
 #define FONT_TEX 0x7FFE0003u    /* a name no program asks for (hud.c's are 0x7FFE0001 and 2) */
 static GLuint font_tex;     /* FONT_TEX once made, 0 before */
 #endif
-static char ver_line[2][2][40];     /* [line][name, number] */
+static char ver_line[3][2][40];     /* [line][name, number] */
 static int ver_n;
 
 /* printable ASCII the font has, no line end */
@@ -462,9 +463,16 @@ static void ver_copy(char *d, size_t n, const char *s)
 
 static void versions_read(void)
 {
-    char core[40] = "", drv[40] = "", own[40] = "";
+    char core[40] = "", drv[40] = "", own[40] = "", clk[24] = "";
     if (CORE_VERSION_OK && pnd_gl_core_version(own, sizeof own) > 0)
         ver_copy(core, sizeof core, own);
+#ifndef SPLASH_STANDALONE
+    /* the core's clock (0.5.81), as the core says it in the same word as its version (0x58 [63:48]: 125
+     * in the 125 MHz core, 0 in every 100 MHz core), a line of its own under the core's: the corner
+     * shows which of the package's cores was loaded (Pinedra Collection's GPU clock) */
+    if (core[0] && g && g->dev)
+        snprintf(clk, sizeof clk, "%u MHz", dev_core_mhz(g->dev));
+#endif
     FILE *f = core[0] ? NULL : fopen(VERSIONS_FILE, "r");      /* an older core: the package's */
     if (f) {
         char line[96];
@@ -481,6 +489,8 @@ static void versions_read(void)
     ver_n = 0;
     if (core[0])
         snprintf(ver_line[ver_n][0], sizeof ver_line[0][0], "core"), snprintf(ver_line[ver_n++][1], sizeof ver_line[0][1], "%s", core);
+    if (clk[0])
+        snprintf(ver_line[ver_n][0], sizeof ver_line[0][0], "clock"), snprintf(ver_line[ver_n++][1], sizeof ver_line[0][1], "%s", clk);
     if (drv[0])
         snprintf(ver_line[ver_n][0], sizeof ver_line[0][0], "driver"), snprintf(ver_line[ver_n++][1], sizeof ver_line[0][1], "%s", drv);
 }
