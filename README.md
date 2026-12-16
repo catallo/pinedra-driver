@@ -2,6 +2,8 @@
 
 # Pinedra driver & SDK
 
+> **This repository has moved into [pinedra-gpu](https://github.com/catallo/pinedra-gpu).** The driver, the runtime and the SDK are there now, beside the core and the driver model they follow. Issues and pull requests go there, and so do new releases (tagged `driver-vX.Y.Z`). The releases up to 0.5.81 stay here.
+
 The driver of Pinedra GPU, a fixed-function 3D graphics processor for the MiSTer FPGA. It runs on the
 DE10-Nano's ARM (a dual Cortex-A9 with NEON) as the system's OpenGL library, `libGL.so.1`, and gives
 programs OpenGL 1.x and OpenGL ES 1.1: the state machine, transformation, lighting, clipping, texture
